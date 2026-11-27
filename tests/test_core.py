@@ -7,6 +7,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import os
 import sys
 import threading
 
@@ -326,10 +327,14 @@ def test_claude_translate_batch_splits_on_max_tokens():
 
 
 def test_claude_translate_batch_refusal():
+    # v0.10.1 (RF1): a refusal no longer raises; every block the model keeps declining stays in the original
     blocks = st.parse_srt_text(SAMPLE)
-    client = _FakeClient([_FakeResp("", stop="refusal")])
-    with pytest.raises(st.BatchRefused):
-        st.claude_translate_batch(client, blocks, "English", "Portuguese", st._BUILTIN_MODELS[0], [], "", True, st.UsageTotals())
+    client = _FakeClient([_FakeResp("", stop="refusal") for _ in range(60)])
+    out = st.claude_translate_batch(client, blocks, "English", "Portuguese", st._BUILTIN_MODELS[0], [], "", True,
+                                    st.UsageTotals())
+    translatable = [i for i, b in enumerate(blocks) if st.build_batch_prompt([b], True)[1]]
+    assert translatable and all(out[i].get("_refused") for i in translatable)
+    assert [b["text_lines"] for b in out] == [b["text_lines"] for b in blocks]
 
 
 # ── Quality control ──────────────────────────────────────────────────
@@ -381,7 +386,7 @@ def test_loader_sorts_versions_as_numbers(tmp_path):
 
 
 def test_loader_picks_this_version():
-    assert st.APP_VERSION == "v0.10.0"
+    assert st.APP_VERSION == "v0.10.1"
 
 
 # ── v0.8.1 · A1: safe writes ────────────────────────────────────────
@@ -609,8 +614,25 @@ def test_utf16_output_roundtrip_is_utf8(tmp_path):
 # v0.9.0
 # ════════════════════════════════════════════════════════════════════
 
+def _find_media():
+    """The project's 'test media' folder: SRT_STUDIO_MEDIA if set, else the first 'test media' folder above
+    this file (SRT Studio\\v.0.10.0\\tests → SRT Studio\\test media; also from archive\\v0.10.0\\tests)."""
+    import os
+    env = os.environ.get("SRT_STUDIO_MEDIA")
+    if env:
+        return pathlib.Path(env)
+    for up in pathlib.Path(__file__).resolve().parents[1:4]:
+        if (up / "test media").is_dir():
+            return up / "test media"
+    return pathlib.Path(__file__).resolve().parents[2] / "test media"
+
+
+MEDIA = _find_media()
+needs_media = pytest.mark.skipif(not MEDIA.exists(), reason="local test media not available")
+
+
 def test_app_renamed():
-    assert st.APP_NAME == "SRT Studio" and st.APP_VERSION == "v0.10.0"
+    assert st.APP_NAME == "SRT Studio" and st.APP_VERSION == "v0.10.1"
     assert st.CONFIG_PATH.name == ".srt_studio_config.json"
 
 
@@ -687,7 +709,14 @@ def test_language_list_and_notice_cover_every_language():
         assert c in st._MM_LANG or c.split("-")[0] in ("en",), c
 
 
-
+@needs_media
+def test_detect_on_test_media():
+    want = {"Rick.and.Morty.S07E04.BD.REMUX.DTS-HD.MA.5.1-PB69.th-NO_SYNC.srt": "th-TH",
+            "Blade Runner (1982) [1080p] [Sci-Fi].pt.srt": "pt-BR",
+            "Blade Runner 1982.Workprint BluRay 1080p.x264_NO_SYNC.srt": "es-ES",
+            "Tenet (2020) [1080p] [Sci-Fi].en.srt": "en-US"}
+    for name, code in want.items():
+        assert st.detect_language(st.load_subtitle(str(MEDIA / name)).blocks) == code, name
 
 
 # ── F1 formats ───────────────────────────────────────────────────────
@@ -781,7 +810,20 @@ def test_picture_subtitles_refused(tmp_path):
             st.load_subtitle(str(p))
 
 
-
+@needs_media
+def test_t7_ass_file_from_test_media(tmp_path):
+    src = MEDIA / "Rick and Morty S07E04 That's Amorte.DVD.NonHI.en.SDS-NO_SYNC.ass"
+    doc = st.load_subtitle(str(src))
+    n_events = len(doc.ssa.events)
+    assert len(doc.blocks) > 100
+    text = st.render_subtitle(doc, _fake_translate(doc.blocks))
+    out = tmp_path / "out.ass"
+    st.write_subtitle_text(text, str(out), "utf-8")
+    again = st.load_subtitle(str(out))
+    assert len(again.ssa.events) == n_events
+    assert again.ssa.styles.keys() == doc.ssa.styles.keys()
+    tags = lambda d: [re.findall(r"\{[^}]*\}", " ".join(b["text_lines"])) for b in d.blocks]
+    assert tags(again) == tags(doc)                                   # {\an4\pos(…)} etc. unchanged
 
 
 # ── R1 check and repair ──────────────────────────────────────────────
@@ -868,10 +910,19 @@ def test_credit_phrase_mid_film_is_not_an_ad():
     assert not [p for p in st.check_subtitle(blocks) if p["kind"] == "ad_line"]
 
 
+@needs_media
+def test_good_test_media_files_have_no_problems():
+    for name in ("Blade Runner (1982) [1080p] [Sci-Fi].en.srt", "Don't Let Go (2019) [1080p] [Horror].en.srt",
+                 "Tenet (2020) [1080p] [Sci-Fi].en.srt", "Dunkirk (2017) [1080p] [Action-Adventure].en.srt"):
+        doc = st.load_subtitle(str(MEDIA / name))
+        assert st.check_subtitle(doc, parse_problems=doc.problems) == [], name
 
 
-
-
+@needs_media
+def test_t4_ad_block_found():
+    doc = st.load_subtitle(str(MEDIA / "Dont.Let.Go.2019.HDRip.XviD.AC3-EVO-NO_SYNC.srt"))
+    ads = [p for p in st.check_subtitle(doc) if p["kind"] == "ad_line"]
+    assert ads and "explosiveskull" in ads[0]["detail"]
 
 
 # ── N1 notice ────────────────────────────────────────────────────────
@@ -1025,7 +1076,7 @@ def _stub_app(tmp_path):
     return ns
 
 
-def _run_worker(tmp_path, monkeypatch, client_cls=None, engine="claude", free=None, sample=False, n=12, bsize=4,
+def _run_worker(tmp_path, monkeypatch, client_cls=None, engine="claude", free=None, sample=False, n=12, bsize=4, rtl=None,
                 prepare=None):
     text = "".join(f"{i}\n00:00:{10 + 2 * i:02d},000 --> 00:00:{11 + 2 * i:02d},000\nLine number {i} here\n\n"
                    for i in range(1, n + 1))
@@ -1048,6 +1099,8 @@ def _run_worker(tmp_path, monkeypatch, client_cls=None, engine="claude", free=No
            "output_encoding": "utf-8-sig", "notice": not sample,
            "notice_text": st.notice_text_for("pt-BR", "MyMemory" if engine == "free" else "Claude Haiku 5.5"),
            "notice_secs": 4, "notice_custom": ""}
+    if rtl:
+        run["rtl"] = rtl                  # v0.10.1 (RT1)
     st.App._worker(app, doc.blocks if not sample else doc.blocks[:4], sample, [], run)
     done = [f for f in app.posted if getattr(f, "__name__", "") == "<lambda>"]
     result = None
@@ -1156,7 +1209,8 @@ def test_x3_probe_root_named_and_on_top(gui_app):
     try:
         st._prepare_probe_root(root)
         assert root.title() == "SRT Studio"
-        assert bool(root.attributes("-topmost"))
+        if sys.platform == "win32":                  # LX1: an X11 window manager may ignore -topmost (WSLg does)
+            assert bool(root.attributes("-topmost"))
     finally:
         root.destroy()
 
@@ -1193,7 +1247,7 @@ def test_x5_identity_constants():
     assert st.APP_REDDIT == "https://www.reddit.com/r/SRTStudio/"
     assert st.APP_LICENCE == "MIT" and len(st.APP_FEATURES) >= 6
     info = st.app_version_info("8.6.13")
-    assert info.startswith("SRT Studio 0.10.0 · ") and "Python " in info and "Tk 8.6.13" in info
+    assert info.startswith("SRT Studio 0.10.1 · ") and "Python " in info and "Tk 8.6.13" in info
     assert "srt-translator/" not in pathlib.Path(st.__file__).read_text(encoding="utf-8")
 
 
@@ -1404,7 +1458,7 @@ def test_s1_sync_tab_apply_undo_save(gui_app, tmp_path):
     src.write_text(SAMPLE, encoding="utf-8")
     app._load_source_file(str(src))
     orig = [b["timestamp"] for b in app.source_blocks]
-    assert app.notebook.tab(app.TAB_SYNC, "text").strip() == "Sync" and app.TAB_LOG == 3
+    assert app.notebook.tab(app.TAB_SYNC, "text").strip().endswith("Sync") and app.TAB_LOG == 5
     assert [m[1] for m in st.SYNC_METHODS][:3] == ["auto_sub", "auto_video", "auto_track"]   # decision 24
     assert app._sync_row_chip.cget("text") == "not checked"
     app._select_sync_method("shift")
@@ -1485,7 +1539,7 @@ def test_s2_check_on_load_fix_it_and_folder(gui_app, tmp_path):
     res = app._sync_check[0]
     assert res.status == "offset" and abs(res.offset_ms + 2_500) <= 10
     assert app._sync_row_chip.cget("text") == "⚠ +2.5 s vs Film.pt.srt"
-    assert app._sync_row_link.cget("text") == "Fix…"
+    assert app._sync_row_link.cget("text") == "Sync ›"          # v0.10.1 (LY1): the link opens the Sync tab
     orig = [b["timestamp"] for b in app.source_blocks]
     assert [b["timestamp"] for b in app.source_blocks] == orig          # a check never changes anything
     app._open_sync_tab()
@@ -1518,7 +1572,7 @@ def test_s2_check_on_load_fix_it_and_folder(gui_app, tmp_path):
 
 
 def test_help_mentions_v0100():
-    for text in ("NEW IN v0.10.0", "Sync tab", "Ctrl+1, 2, 3, 4", "Shift", "Frame rate", "Two points", "Hints",
+    for text in ("NEW IN v0.10.0", "Sync tab", "Ctrl+1 … 6", "Shift", "Frame rate", "Two points", "Hints",
                  "Try it", "Undo sync", "Save synced copy", "Sync report", "To another", "Check sync",
                  "Check on load", "SYNC CHECK", "Check a folder", "Cannot tell", "Different cut", "Fix it",
                  "Confidence", ".bak", "Video tools", "FFmpeg", "LGPL", "VIDEO TOOLS", "To the video",
@@ -1526,6 +1580,7 @@ def test_help_mentions_v0100():
         assert text.lower() in st.HELP_TEXT.lower(), text
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the FFmpeg download is Windows only (LX1); Linux: test_lx1_…")
 def test_s3_ensure_ffmpeg_asks_downloads_and_reports(gui_app, tmp_path, monkeypatch):
     app = gui_app
     got = []
@@ -1548,6 +1603,30 @@ def test_s3_ensure_ffmpeg_asks_downloads_and_reports(gui_app, tmp_path, monkeypa
     assert got[1] is done and app._ff_job is None and not app._ff_dlg.winfo_exists()
     assert st.APP_FEATURES[-1].endswith("(video tools: FFmpeg, LGPL, downloaded on demand)")
     assert "ffmpeg_path" in app._settings_snapshot()
+
+
+def test_lx1_linux_ffmpeg_question_has_no_download(gui_app, monkeypatch):
+    """LX1: off Windows the pinned FFmpeg zip is never offered; the question says how to install FFmpeg."""
+    app = gui_app
+    monkeypatch.setattr(st.srt_media, "CAN_DOWNLOAD", False)
+    monkeypatch.setattr(st.srt_media, "find_ffmpeg", lambda *a, **k: None)
+    called = []
+    monkeypatch.setattr(st.srt_media, "download_ffmpeg", lambda *a, **k: called.append(1))
+    app.ensure_ffmpeg("Sync to the video", lambda ff: None)
+
+    def texts(w):
+        for c in w.winfo_children():
+            try:
+                yield str(c.cget("text"))
+            except st.tk.TclError:
+                pass
+            yield from texts(c)
+    seen = list(texts(app._ff_ask))
+    app._ff_ask.destroy()
+    assert any("sudo apt install ffmpeg" in s for s in seen) and "Download" not in seen, seen
+    app._download_ffmpeg(lambda ff: None)
+    app.update()
+    assert not called and getattr(app, "_ff_job", None) is None
 
 
 def test_s4_to_the_video_with_a_fake_audio(gui_app, tmp_path, monkeypatch):
@@ -1608,8 +1687,9 @@ def test_s5_track_helpers():
                "default": False, "text": False, "ext": "", "lines": 0}]
     assert st.best_track(tracks, "en-US") == 0 and st.best_track(tracks, "pt-BR") == 2
     assert st.best_track(tracks, "th-TH") == 0 and st.best_track([tracks[3]], "pt-BR") == -1
-    assert st.track_virtual_path(r"D:\v\Movie.mkv", tracks[2]).endswith("Movie.pt.ass")
-    assert st.track_display("D:/v/Movie.mkv", tracks[0]).startswith("Movie.mkv · track 1 (English")
+    movie = os.path.join("v", "Movie.mkv")          # LX1: a path of this system (a "D:\\" path is one name on Linux)
+    assert st.track_virtual_path(movie, tracks[2]).endswith("Movie.pt.ass")
+    assert st.track_display(movie, tracks[0]).startswith("Movie.mkv · track 1 (English")
     # tracks in languages the app does not translate still get a name (not "bul", "hrv", "mac")
     assert [st.language_name(c) for c in ("bul", "hrv", "mac", "nor", "eng")] == \
         ["Bulgarian", "Croatian", "Macedonian", "Norwegian", "English"]
@@ -1638,7 +1718,12 @@ def test_s5_picker_load_and_reference(gui_app, tmp_path):
             if isinstance(w, st.tk.Button) and w.cget("text") == "Load and translate"][0]
     load.invoke()
     assert app.input_path == str(tmp_path / "Show.en.srt") and app._origin["track"]["n"] == 1
-    assert [w.cget("text") for w in app._chips.winfo_children()][0] == "from MKV · track 1"
+    assert app._chip_texts[0] == "from MKV · track 1"           # v0.10.1 (LY1): chips wrap, order kept here
+    app._chips_width = None
+    app._flow_chips(object())                                    # a re-wrap keeps the order on screen
+    rows = [r for r in app._chip_rows]
+    shown = [w.cget("text") for r in rows for w in r.pack_slaves()]
+    assert shown == app._chip_texts, shown
     assert app._output_name().startswith("Show.") and str(video) in app._recent
     app._show_track_picker(str(video), tracks, "reference")
     app._track_tree.selection_set("1")
@@ -1648,3 +1733,831 @@ def test_s5_picker_load_and_reference(gui_app, tmp_path):
     assert app._ref_path == str(f2) and app._ref_label.cget("text").startswith("Show.mkv · track 2")
     assert app._sync_method == "auto_sub"
     app._select_sync_method("shift")
+
+
+# ── v0.10.1 · LY1: "At a glance" statistics ─────────────────────────
+
+def _blk(s, e, *lines):
+    return {"id": "1", "timestamp": st.make_timestamp(s, e), "text_lines": list(lines)}
+
+
+def test_ly1_stats_counts():
+    blocks = [
+        _blk(1000, 3000, "<i>Hello there.</i>", "- Who is it?"),      # 24 visible chars in 2 s: 12 cps
+        _blk(3050, 4000, "(DOOR SLAMS) Run, now, run fast!"),         # 32 chars in 0.95 s: too fast; gap 50 ms
+        _blk(3900, 6000, "♪ la la ♪"),                                 # starts before the previous end: overlap
+        _blk(9000, 9500, ""),                                          # empty: no reading speed
+    ]
+    s = st.subtitle_stats(blocks)
+    assert s["blocks"] == 4 and s["length_ms"] == 8500
+    assert s["words"] == 2 + 4 + 6 + 4
+    assert s["too_fast"] == 1 and s["overlaps"] == 1 and s["short_gaps"] == 1
+    assert s["longest_line"] == len("(DOOR SLAMS) Run, now, run fast!")
+    assert s["italic"] == 1 and s["sound_labels"] == 2 and s["speakers"] == 1
+    assert s["avg_cps"] == round((24 + 32 + 9) * 1000 / (2000 + 950 + 2100), 1)
+
+
+def test_ly1_stats_empty_and_untimed():
+    assert st.subtitle_stats([])["blocks"] == 0 and st.subtitle_stats([])["avg_cps"] == 0.0
+    s = st.subtitle_stats([{"id": "1", "timestamp": "nonsense", "text_lines": ["Hi"]}])
+    assert s["length_ms"] == 0 and s["words"] == 1 and s["too_fast"] == 0
+
+
+def test_ly1_stats_display_texts():
+    assert st.format_length(5_532_000) == "1 h 32 min" and st.format_length(1_306_000) == "21 min 46 s"
+    assert st.format_length(45_000) == "45 s"
+    s = st.subtitle_stats([_blk(1000, 3000, "Hello."), _blk(2500, 4000, "(SIGH)")])
+    d = st.stats_display(s)
+    assert set(d) == {k for k, _, _ in st.STAT_TILES}
+    assert d["overlaps"] == "1 · 0" and d["italic"] == "0 · 1" and d["longest_line"] == "6 chars"
+    assert st.stats_display(st.subtitle_stats([]))["length"] == "—"
+
+
+def test_ly1_help_describes_the_new_layout():
+    for text in ("NEW IN v0.10.1", "AT A GLANCE", "Overview", "Convert / Extract", "Fix tab", "■ Stop",
+                 "Sub from video…", "Edit list…", "Ctrl+1 … 6"):
+        assert text.lower() in st.HELP_TEXT.lower(), text
+    assert "Ctrl+1/2/3/4" not in st.HELP_TEXT and "Names tab:" not in st.HELP_TEXT
+
+
+def test_sb1_status_line_larger(gui_app):
+    app = gui_app
+    app.update()
+    assert app._status_bar.winfo_reqheight() == app.px(34) and st.STATUS_BAR_PX == 34
+    size = abs(int(app.tk.call("font", "actual", app._status_label.cget("font"), "-size")))
+    assert size == 10 and size > st.FONTS["tiny"][1], size              # was "tiny" (9 pt)
+    assert app._status_label.cget("fg") == st.COLORS["text_bright"]
+
+
+def test_pg1_progress_line_state():
+    now = 100.0
+    assert st.progress_line_state({}, None, now) == ("idle", None)
+    jobs = {"translate": {"pct": 40.0, "t": 1}, "sync": {"pct": None, "t": 2}}
+    assert st.progress_line_state(jobs, None, now) == ("slide", None)          # the newest job wins
+    assert st.progress_line_state({"translate": {"pct": 40.0, "t": 1}}, None, now) == ("bar", 40.0)
+    assert st.progress_line_state({}, ("done", now + 1), now) == ("done", None)
+    assert st.progress_line_state({}, ("done", now - 1), now) == ("idle", None)  # green fades after 2 s
+    assert st.progress_line_state({}, ("fail", None), now + 999) == ("fail", None)  # red stays
+
+
+def test_pg1_tab_dots():
+    jobs = {"translate": {"tab": 1, "pct": 5.0, "t": 1}, "tracks": {"tab": None, "pct": None, "t": 2}}
+    assert st.tab_dots(jobs, None, 5) == {1: "blue"}
+    assert st.tab_dots(jobs, "info", 5) == {1: "blue", 5: "blue"}
+    assert st.tab_dots({}, "info", 5) == {}                                     # no job: no blue dot on Log
+    assert st.tab_dots({}, "warn", 5) == {5: "amber"} and st.tab_dots(jobs, "error", 5)[5] == "red"
+
+
+def test_pg1_jobs_line_and_dots_in_the_window(gui_app):
+    app = gui_app
+    app.notebook.select(app.TAB_OVERVIEW)
+    app._log_unread = None
+    app._job_start("translate", app.TAB_TRANSLATE, determinate=True)
+    app._job_progress("translate", 50)
+    app.update()
+    assert st.progress_line_state(app._jobs, app._pl_flash, 0)[0] == "bar"
+    assert app._pl.find_all(), "the line draws a bar"
+    app._log("a line while running")
+    assert _pump_until(app, lambda: app._log_unread == "info")
+    app._log("something went wrong", "error")
+    assert _pump_until(app, lambda: app._log_unread == "error")
+    assert app._dots_shown.get(app.TAB_LOG) == "red"
+    app._job_end("translate", ok=False)
+    assert app._pl_flash == ("fail", None)
+    app.notebook.select(app.TAB_LOG)
+    app.update()
+    assert app._log_unread is None and app._pl_flash is None                  # opening the Log reads it
+    if app._pl_after:                                                          # cancelled in Tcl, as on close
+        app.tk.call("after", "cancel", app._pl_after)
+        app._pl_after = None
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+def test_lg1_log_source_and_secrets():
+    assert st.log_source("Repair done: 2 change(s)", {}) == "FIX"
+    assert st.log_source("Sync applied: Shift −1.000 s", {}) == "SYNC"
+    assert st.log_source("Batch 3/9 done", {"translate": {"t": 2}, "sync": {"t": 1}}) == "TRANSLATE"
+    assert st.log_source("Models: 14", {}) == "APP"
+    s = st.scrub_secrets("key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv_wxyz-123 rejected")
+    assert "AbCdEfGh" not in s and "sk-ant-api03" in s and s.endswith("… rejected")
+    assert st.scrub_secrets("no secret here") == "no secret here"
+    rec_w, rec_i = {"tag": "warn", "run": 1}, {"tag": "info", "run": 2}
+    assert st.log_line_passes(rec_w, "warn", 2) and not st.log_line_passes(rec_i, "warn", 2)
+    assert st.log_line_passes(rec_i, "run", 2) and not st.log_line_passes(rec_w, "run", 2)
+    assert not st.log_line_passes(rec_w, "error", 2) and st.log_line_passes(rec_w, "all", 2)
+
+
+def test_lg1_log_tab_filters_cap_and_save(gui_app, tmp_path, monkeypatch):
+    app = gui_app
+    n0 = len(app._log_records)
+    app._log("Loaded: film.srt", "accent")
+    app._log("Something odd", "warn")
+    app._log("sk-ant-api03-SECRETSECRETSECRET leaked?", "error")
+    assert _pump_until(app, lambda: len(app._log_records) == n0 + 3)
+    recs = app._log_records[-3:]
+    assert recs[0]["src"] == "FILE" and "SECRETSECRET" not in recs[2]["msg"]
+    app._set_log_mode("error")
+    shown = app.log_text.get("1.0", "end")
+    assert "leaked?" in shown and "Something odd" not in shown and "Loaded" not in shown
+    assert app._log_pills["error"].cget("text").startswith("Errors ")
+    out = tmp_path / "log.txt"
+    monkeypatch.setattr(st.filedialog, "asksaveasfilename", lambda *a, **k: str(out))
+    app._save_log()
+    saved = out.read_text(encoding="utf-8")
+    assert "leaked?" in saved and "Something odd" not in saved and "SECRETSECRET" not in saved
+    app._set_log_mode("all")
+    monkeypatch.setattr(st, "LOG_CAP", n0 + 5)
+    for i in range(6):
+        app._log(f"line {i}")
+    assert _pump_until(app, lambda: app._log_records[-1]["msg"] == "line 5")
+    assert len(app._log_records) == n0 + 5                       # the oldest lines were dropped
+
+
+# ── v0.10.1 · CV1: Convert / Extract ────────────────────────────────
+
+CV_SAMPLE = ("1\n00:00:01,000 --> 00:00:03,500\n<i>Hello there.</i>\n\n"
+             "2\n00:00:04,000 --> 00:00:06,000\n{\\an8}Top line\nsecond line\n\n"
+             "3\n00:00:07,250 --> 00:00:09,000\nGoodbye.\n\n")
+
+
+def _cv_doc(tmp_path, text=CV_SAMPLE, name="Film.en.srt"):
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return p, st.load_for_convert(str(p))
+
+
+def test_cv1_round_trip_every_writable_format(tmp_path):
+    pysubs2 = pytest.importorskip("pysubs2")
+    src, doc = _cv_doc(tmp_path)
+    before = src.read_bytes()
+    for fmt, _label, ext in st.WRITE_FORMATS:
+        text, _changes = st.convert_doc(doc, fmt)
+        back = pysubs2.SSAFile.from_string(text, format_=fmt)       # MicroDVD declares its frame rate ({1}{1})
+        evs = [e for e in back.events if not e.is_comment]
+        assert len(evs) == 3, fmt
+        assert "Goodbye." in evs[2].plaintext and "Hello there." in evs[0].plaintext, fmt
+        tol = {"microdvd": 50, "mpl2": 100, "tmp": 1000}.get(fmt, 15)
+        assert abs(evs[2].start - 7250) <= tol, (fmt, evs[2].start)
+        out = st.converted_path(str(src), ext)
+        st.write_converted(text, out, fmt, "utf-8-sig", doc.encoding)
+        assert pathlib.Path(out).exists() and out != str(src)
+    assert src.read_bytes() == before                              # the source is never changed
+
+
+def test_cv1_lost_or_changed_list(tmp_path):
+    _src, doc = _cv_doc(tmp_path)
+    text, changes = st.convert_doc(doc, "srt")
+    assert "{\\an8}" not in text and "<i>Hello there.</i>" in text
+    assert [c[0] for c in changes] == [2] and "\\an8" in changes[0][3]
+    plain, ch2 = st.convert_doc(doc, "srt", keep_basic=False)
+    assert "<i>" not in plain and any("removed" in c[3] for c in ch2)
+    ass_text, ch3 = st.convert_doc(doc, "ass")
+    assert "\\an8" in ass_text and ch3 == []                        # ASS keeps everything
+
+
+@needs_media
+def test_cv1_ass_to_srt_on_test_media(tmp_path):
+    doc = st.load_for_convert(str(MEDIA / "Rick and Morty S07E04 That's Amorte.DVD.NonHI.en.SDS-NO_SYNC.ass"))
+    text, changes = st.convert_doc(doc, "srt")
+    assert changes and "{\\" not in text and "\\pos(" not in text
+    plain = lambda s: re.sub(r"\{[^}]*\}|<[^>]+>|\\N|\s", "", s)            # noqa: E731
+    for n, before, _after, why in changes:                       # every row points at its own block
+        if n:
+            assert plain(" ".join(doc.blocks[n - 1]["text_lines"])) == plain(before), (n, before, why)
+    assert len(st.parse_srt_text_ex(text)[0]) + sum(1 for c in changes if c[2] == "") >= len(doc.blocks) - 2
+
+
+def test_cv1_small_readers_and_names(tmp_path):
+    blocks = st.parse_sbv("0:00:01.000,0:00:03.500\nHello\n\n0:00:04.000,0:00:05.000\nBye\nnow\n")
+    assert [b["text_lines"] for b in blocks] == [["Hello"], ["Bye", "now"]]
+    assert st.timestamp_ms(blocks[0]["timestamp"]) == (1000, 3500)
+    assert st.sub_flavour(b"{1}{50}Hello") == "microdvd" and st.sub_flavour(b"\x00\x00\x01\xba...") == "vobsub"
+    assert st.sub_flavour(b"[INFORMATION]\n[TITLE]x\n") == "subviewer"
+    src = tmp_path / "Film.en.srt"
+    assert st.converted_path(str(src), ".vtt").endswith("Film.en.vtt")
+    assert st.converted_path(str(src), ".srt").endswith("Film.en.converted.srt")
+    taken = set()
+    v = str(tmp_path / "Movie.mkv")
+    t = {"n": 3, "language": "eng", "forced": False, "sdh": False}
+    assert st.extract_name(v, t, ".srt", taken).endswith("Movie.en.srt")
+    assert st.extract_name(v, t, ".srt", taken).endswith("Movie.en.2.srt")
+    assert st.extract_name(v, dict(t, forced=True), ".vtt", taken).endswith("Movie.en.forced.vtt")
+    (tmp_path / "x.stl").write_bytes(b"850STL25.01\x00\x00\x00" + b"\x00" * 100)
+    with pytest.raises(st.SubtitleError):
+        st.load_for_convert(str(tmp_path / "x.stl"))
+
+
+def test_cv1_ffmpeg_formats(tmp_path):
+    ff = st.srt_media.find_ffmpeg()
+    if not ff:
+        pytest.skip("FFmpeg not available")
+    (tmp_path / "song.lrc").write_text("[00:01.00]First line\n[00:03.50]Second line\n[00:06.00]\n", encoding="utf-8")
+    doc = st.load_for_convert(str(tmp_path / "song.lrc"), ff=ff, tmp_dir=tmp_path / "tmp")
+    assert len(doc.blocks) >= 2 and "First line" in doc.blocks[0]["text_lines"][0] and "FFmpeg" in doc.label
+    (tmp_path / "old.sub").write_text("[INFORMATION]\n[TITLE]Test\n[END INFORMATION]\n\n"
+                                      "00:00:01.00,00:00:03.00\nHello there\n\n"
+                                      "00:00:04.00,00:00:06.00\nGoodbye\n", encoding="utf-8")
+    doc2 = st.load_for_convert(str(tmp_path / "old.sub"), ff=ff, tmp_dir=tmp_path / "tmp2")
+    assert [b["text_lines"][0] for b in doc2.blocks] == ["Hello there", "Goodbye"]
+    with pytest.raises(st.SubtitleError):
+        st.load_for_convert(str(tmp_path / "song.lrc"), ff=None)
+
+
+def test_cv1_tab_one_and_many(gui_app, tmp_path, monkeypatch):
+    app = gui_app
+    src = tmp_path / "Conv.en.srt"
+    src.write_text(CV_SAMPLE, encoding="utf-8")
+    before = src.read_bytes()
+    app._load_source_file(str(src))
+    app.notebook.select(app.TAB_CONVERT)
+    app._cv_set_mode("one")
+    app._cv_fmt.set("WebVTT")
+    assert app._cv_view_pills["lost"].cget("text") == "Lost or changed 1"
+    assert len(app._cv_tree.get_children()) == 3
+    app._cv_view = "lost"
+    app._cv_refresh()
+    assert app._cv_tree.get_children() == ("b2",)
+    app._cv_view = "output"
+    app._cv_go.invoke()
+    out = tmp_path / "Conv.en.vtt"
+    assert out.exists() and out.read_text(encoding="utf-8").startswith("WEBVTT") and src.read_bytes() == before
+    # several files: one good, one bad; nothing is overwritten
+    (tmp_path / "b.srt").write_text(CV_SAMPLE, encoding="utf-8")
+    (tmp_path / "bad.srt").write_text("no subtitle here", encoding="utf-8")
+    app._cv_set_mode("many")
+    app._cv_files = [str(tmp_path / "b.srt"), str(tmp_path / "bad.srt"), str(src)]
+    app._cv_refresh()
+    assert app._cv_go.cget("text") == "Convert 3 files"
+    app._cv_go.invoke()
+    assert _pump_until(app, lambda: app._cv_job is None and len(app._cv_rows) == 3, timeout=30)
+    res = {pathlib.Path(p).name: r for p, r in app._cv_rows.items()}
+    assert res["b.srt"][2] == "ok" and res["bad.srt"][2] == "bad"
+    assert (tmp_path / "b.vtt").exists() and (tmp_path / "Conv.en.converted.vtt").exists()   # .vtt existed
+    app._cv_fmt.set("SRT (SubRip)")
+    app._cv_set_mode("one")
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+def test_ui1_interface_language_setting_and_restart(gui_app, monkeypatch):
+    """Settings → General → Interface language: saved at once, Restart now only when the language changes,
+    no restart while a job runs, a restart closes the app and starts it again (process start mocked)."""
+    import json
+    app = gui_app
+    labels = [lbl for _, lbl in st.ui_language_choices()]
+    assert labels[0].startswith("Same as Windows (") and labels[1:] == ["English", "Português (Brasil)", "Español"]
+    app._show_settings()
+    app.update()
+    try:
+        cb = app._ui_lang_combo
+        assert cb.get() == labels[0] and not app._ui_restart.winfo_ismapped()
+        cb.current(2)
+        cb.event_generate("<<ComboboxSelected>>")
+        app.update()
+        assert app.ui_language.get() == "pt-BR" and app._ui_restart.winfo_ismapped()
+        assert json.loads(st.CONFIG_PATH.read_text(encoding="utf-8"))["ui_language"] == "pt-BR"
+        started, closed = [], []
+        monkeypatch.setattr(st.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+        monkeypatch.setattr(app, "_on_close", lambda: closed.append(1))
+        monkeypatch.setattr(st.messagebox, "showinfo", lambda *a, **k: closed.append("refused"))
+        app._jobs["sync"] = {"tab": None, "pct": None, "t": 0}
+        app._restart_app()
+        assert closed == ["refused"] and not started
+        del app._jobs["sync"]
+        app._restart_app()
+        assert closed == ["refused", 1] and started and started[0][0] == st.sys.executable
+        cb.current(1)                                          # back to English: no restart needed
+        cb.event_generate("<<ComboboxSelected>>")
+        app.update()
+        assert not app._ui_restart.winfo_ismapped()
+    finally:
+        app.ui_language.set("auto")
+        st.save_config({"ui_language": "auto"})
+        app._settings_dlg.destroy()
+        app.update()
+
+
+def test_cv1_converts_the_blocks_as_they_are_now(gui_app, tmp_path):
+    """Convert after a sync (and after Fix all) writes the synced / repaired subtitle, not the file as loaded."""
+    app = gui_app
+    src = tmp_path / "Now.en.srt"
+    src.write_text(AD_SAMPLE, encoding="utf-8")
+    app._load_source_file(str(src))
+    app._select_sync_method("shift")
+    app._sh_var.set("2.0")
+    app.update()
+    app._sync_apply_btn.invoke()
+    app.notebook.select(app.TAB_CONVERT)
+    app._cv_set_mode("one")
+    app._cv_fmt.set("WebVTT")
+    app._cv_go.invoke()
+    vtt = (tmp_path / "Now.en.vtt").read_text(encoding="utf-8")
+    assert "00:00:06.000 -->" in vtt and "00:00:04.000 -->" not in vtt     # block 2 moved from 4 s to 6 s
+    app._sync_undo()
+    app._fix_all_btn.invoke()
+    (tmp_path / "Now.en.vtt").unlink()
+    app._cv_go.invoke()
+    assert "explosiveskull" not in (tmp_path / "Now.en.vtt").read_text(encoding="utf-8")
+    app._cv_fmt.set("SRT (SubRip)")
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+def test_cv1_extract_from_a_video(gui_app, tmp_path):
+    ff = st.srt_media.find_ffmpeg()
+    if not ff:
+        pytest.skip("FFmpeg not available")
+    a, b = tmp_path / "a.srt", tmp_path / "b.srt"
+    a.write_text(CV_SAMPLE, encoding="utf-8")
+    b.write_text("1\n00:00:02,000 --> 00:00:03,000\nOlá.\n\n", encoding="utf-8")
+    video = tmp_path / "Movie.mkv"
+    cmd = [ff["ffmpeg"], "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:d=10",
+           "-i", str(a), "-i", str(b), "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:s", "srt",
+           "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=por", "-disposition:s:1", "forced",
+           str(video)]
+    rc, _o, err = st.srt_media.run(cmd, timeout=60)
+    if rc != 0:
+        pytest.skip(f"could not make a test MKV: {err[:200]}")
+    app = gui_app
+    st.srt_media.TRACK_CACHE = tmp_path / "track_cache"
+    app.notebook.select(app.TAB_CONVERT)
+    app._cv_set_mode("extract")
+    app._cv_fmt.set("WebVTT")
+    app._cv_read_video(ff, str(video))
+    assert _pump_until(app, lambda: app._cv_job is None, timeout=60)
+    assert len(app._cv_tracks) == 2
+    eng = next(t for t in app._cv_tracks if t["language"] == "eng")
+    por = next(t for t in app._cv_tracks if t["language"] == "por")
+    assert eng["_pick"] and not por["_pick"]                     # the forced track is not ticked by default
+    por["_pick"] = True
+    app._cv_refresh()
+    assert app._cv_go.cget("text") == "Extract 2 tracks"
+    app._cv_go.invoke()
+    assert (tmp_path / "Movie.en.vtt").exists() and (tmp_path / "Movie.pt.forced.vtt").exists()
+    assert eng["_result"].startswith("✓ saved")
+    app._cv_fmt.set("SRT (SubRip)")
+    app._cv_set_mode("one")
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+# ── v0.10.1 · EN1: old code pages ───────────────────────────────────
+
+EN1_SAMPLES = {
+    "cp1250": "Nie wiem, co się stało. To jest już za późno, ale czy jestem gotowy? Tak, mnie to nie obchodzi.",
+    "cp1251": "Я не знаю, что это было. Ты был там, но он не сказал мне, как все это было, да?",
+    "cp1252": "Não sei o que você está fazendo. Isso é muito estranho, mas ele também não tem tempo agora.",
+    "cp1253": "Δεν ξέρω τι είναι αυτό. Εσύ και εγώ θα πάμε για να δούμε που είναι, ναι ή όχι;",
+    "cp1254": "Şimdi değil, Ayşe. Bırak beni! Bu çok önemli ama ben ne için burada değil miyim? Sen var mısın?",
+    "cp1255": "אני לא יודע מה זה. "
+              "אתה של זה על הוא כן "
+              "היא אם לא",
+    "cp1256": "أنا لا أعرف ما هذا. "
+              "هل هو في من على هذا "
+              "هي نعم إلى",
+}
+
+
+def _en1_srt(sentence: str, n: int) -> str:
+    return "".join(f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\n{sentence}\n\n" for i in range(1, n + 1))
+
+
+def test_en1_each_code_page_is_read_right():
+    for cp, sentence in EN1_SAMPLES.items():
+        text = _en1_srt(sentence, 40)                       # a few hundred words
+        info = st.read_encoding(text.encode(cp))
+        assert info["enc"] == cp and info["text"] == text and info["certain"], (cp, info["enc"], info["certain"])
+
+
+def test_en1_unsure_hint_and_utf8():
+    short = _en1_srt("Café, résumé!", 2).encode("cp1252")
+    assert not st.read_encoding(short)["certain"]                          # too few words to be sure
+    tr_short = _en1_srt(EN1_SAMPLES["cp1254"], 1).encode("cp1254")
+    info = st.read_encoding(tr_short, hint="Film.tr.srt")
+    assert info["enc"] == "cp1254" and info["certain"]                     # the hint settles a close case
+    pt_short = _en1_srt(EN1_SAMPLES["cp1252"], 1).encode("cp1252")
+    bad = st.read_encoding(pt_short, hint="Film.ru.srt")
+    assert bad["enc"] != "cp1251"                                          # a hint never picks a bad reading
+    utf = _en1_srt(EN1_SAMPLES["cp1251"], 3).encode("utf-8")
+    assert st.read_encoding(utf) == {"text": utf.decode("utf-8"), "enc": "utf-8-sig", "certain": True,
+                                     "candidates": []}                    # valid UTF-8 never goes to code pages
+    assert st.read_encoding(b"1\n00:00:01,000 --> 00:00:02,000\nOK 123\n")["certain"]   # ASCII: all the same
+    rows = st.encoding_choices_differ(st.read_encoding(short)["candidates"])
+    assert len(rows) >= 2 and all(r.get("preview") for r in rows)
+    assert st.encoding_display("cp1254", True) == "Windows-1254 (chosen)"
+    assert st.encoding_display("utf-8-sig") == "UTF-8+BOM"
+
+
+@needs_media
+def test_en1_every_test_media_file_is_certain():
+    """No file of the test set may open the EN1 question (it would stop the harness and the user)."""
+    exts = set(st.TEXT_FORMATS)
+    files = [p for p in MEDIA.rglob("*") if p.is_file() and p.suffix.lower() in exts]
+    assert len(files) >= 20
+    unsure = [p.name for p in files if not st.read_encoding(p.read_bytes(), hint=p.name)["certain"]]
+    assert not unsure, unsure
+
+
+@needs_media
+def test_en1_test_media_western_files_stay_certain_cp1252():
+    for name in ("Blade Runner (1982) [1080p] [Sci-Fi].pt.srt", "Tenet (2020) [1080p] [Sci-Fi].pt.srt",
+                 "Dunkirk (2017) [1080p] [Action-Adventure].pt.srt", "Naked Lunch (1991) [1080p] [Drama].pt-NO_SYNC.srt"):
+        info = st.read_encoding((MEDIA / name).read_bytes(), hint=name)
+        assert info["enc"] == "cp1252" and info["certain"], name
+
+
+def test_en1_source_asks_once_others_never(gui_app, tmp_path, monkeypatch):
+    app = gui_app
+    asked = []
+    monkeypatch.setattr(app, "_ask_encoding", lambda path, doc: asked.append(path) or "cp1254")
+    monkeypatch.setattr(st, "save_config", lambda d: None)
+    f = tmp_path / "Kisa.srt"
+    f.write_bytes(_en1_srt("Ayşe, değil mi?", 2).encode("cp1254"))
+    assert not st.load_subtitle(str(f)).enc_certain
+    app._load_source_file(str(f))
+    assert asked == [str(f)] and app.doc.encoding == "cp1254" and "Ayşe" in app.source_blocks[0]["text_lines"][0]
+    assert app._enc_short == "Windows-1254 (chosen)"
+    app._load_source_file(str(f))                                   # the same bytes: the choice is reused
+    assert len(asked) == 1
+    rows = st.folder_check_rows(app.source_blocks, [str(f)])        # Check a folder never asks
+    assert "encoding uncertain" in rows[0]["text"] and len(asked) == 1
+
+
+# ── v0.10.1 · RF1: a refused line no longer stops the run ───────────
+
+def _refusing(refuse):
+    """A fake client class: refuse(user_text, call_no) → True gives stop_reason 'refusal'; else 'PT ' + line."""
+    import types
+    calls = []
+
+    class Msgs:
+        def create(self, **kw):
+            user = kw["messages"][0]["content"]
+            calls.append(user)
+            if refuse(user, len(calls)):
+                return types.SimpleNamespace(stop_reason="refusal", usage=_FakeUsage(), content=[])
+            out = [{"k": m.group(1), "lines": ["PT " + l for l in m.group(2).split("\n")]}
+                   for m in re.finditer(r"\[([a-z]\d\d)\]\n(.*?)(?=\n\n\[|\Z)",
+                                        user.split("SUBTITLES:\n\n", 1)[-1], re.S)]
+            return types.SimpleNamespace(stop_reason="end_turn", usage=_FakeUsage(),
+                                         content=[types.SimpleNamespace(type="text", text=json.dumps({"blocks": out}))])
+
+    class Client:
+        def __init__(self, **kw):
+            self.messages = Msgs()
+    Client.calls = calls
+    return Client
+
+
+def _rf1_blocks(n):
+    return st.parse_srt_text("".join(f"{i}\n00:00:{i % 60:02d},000 --> 00:00:{i % 60:02d},900\nLine number {i} here\n\n"
+                                     for i in range(1, n + 1)))
+
+
+def test_rf1_batch_of_60_reaches_the_refused_block():
+    cls = _refusing(lambda u, k: "Line number 37 here" in u)
+    usage = st.UsageTotals()
+    out = st.claude_translate_batch(cls(), _rf1_blocks(60), "English", "Portuguese", st._BUILTIN_MODELS[0], [],
+                                    "", True, usage)
+    assert [i for i, b in enumerate(out) if b.get("_refused")] == [36]
+    assert out[36]["text_lines"] == ["Line number 37 here"]
+    assert all(b["text_lines"][0].startswith("PT ") for i, b in enumerate(out) if i != 36)
+    assert usage.calls == len(cls.calls)                         # every attempt is counted in the cost
+
+
+def test_rf1_context_only_refusal_and_resend_that_passes():
+    blocks = _rf1_blocks(4)
+    cls = _refusing(lambda u, k: "Line number 2 here" in u and "REFERENCE" in u)
+    out = st.claude_translate_batch(cls(), blocks, "English", "Portuguese", st._BUILTIN_MODELS[0], [],
+                                    "some context lines", True, st.UsageTotals())
+    assert not any(b.get("_refused") for b in out) and out[1]["text_lines"] == ["PT Line number 2 here"]
+    once = _refusing(lambda u, k: k == 1)                        # refused once, fine on the resend
+    out2 = st.claude_translate_batch(once(), blocks, "English", "Portuguese", st._BUILTIN_MODELS[0], [], "", True,
+                                     st.UsageTotals())
+    assert not any(b.get("_refused") for b in out2) and len(once.calls) == 2
+
+
+def test_rf1_worker_keeps_the_block_and_goes_on(tmp_path, monkeypatch):
+    cls = _refusing(lambda u, k: "Line number 6 here" in u)
+    result, out, app, blocks = _run_worker(tmp_path, monkeypatch, cls, bsize=4)
+    assert result["ok"] and out.exists() and not result.get("failed")
+    assert [r["id"] for r in result["refused"]] == ["6"] and result["refused"][0]["text"] == "Line number 6 here"
+    assert result["kept"] == []                                   # refused ≠ failed batch
+    assert sum("Line number 6 here" in u for u in cls.calls) == 4  # first + resend + half + single; no QC resend
+    assert not any("attempt" in m for _, m in app.logs)           # do_batch never retried it
+    assert "kept in the original" in st.finish_summary(result)[1]
+    assert "Line number 6 here" in out.read_text(encoding="utf-8-sig")
+
+
+def test_rf1_everything_refused_is_a_failure(tmp_path, monkeypatch):
+    cls = _refusing(lambda u, k: True)
+    result, out, app, blocks = _run_worker(tmp_path, monkeypatch, cls, bsize=4)
+    assert result["failed"] and not out.exists()
+
+
+def test_rf1_refused_name_extraction():
+    import types
+
+    class C:
+        class messages:
+            @staticmethod
+            def create(**kw):
+                return types.SimpleNamespace(stop_reason="refusal", usage=_FakeUsage(), content=[])
+    names, usage = st.extract_names(C(), _rf1_blocks(3), st._BUILTIN_MODELS[0], "English")
+    assert names == [] and getattr(usage, "declined", False)
+
+
+# ── v0.10.1 · RT1: right-to-left output ─────────────────────────────
+
+HE = "שלום"                # "shalom" (Hebrew), as escapes (CLAUDE.md section 3)
+
+
+def test_rt1_line_methods_and_tags():
+    R, P = st.RLE, st.PDF
+    assert st.rtl_line(f"{HE}!", "smart") == f"{R}{HE}!{P}"
+    assert st.rtl_line(f"<i>{HE}, Jack?</i>", "smart") == f"<i>{R}{HE}, Jack?{P}</i>"     # tags outside the marks
+    assert st.rtl_line(f"{{\\an8}}{HE}.", "smart") == f"{{\\an8}}{R}{HE}.{P}"
+    assert st.rtl_line(f"{HE} Jack 42.", "smart")[1:-1] == f"{HE} Jack 42."              # words keep their order
+    assert st.rtl_line(f"<i>{HE}?!</i>", "basic") == f"<i>?!{HE}</i>"
+    assert st.rtl_line(f"{HE}!", "off") == f"{HE}!" and st.rtl_line("", "smart") == ""
+    blocks = [{"id": "1", "timestamp": "00:00:01,000 --> 00:00:02,000", "text_lines": [f"{HE}."]}]
+    assert st.apply_rtl(blocks, "off") is blocks
+
+
+def test_rt1_load_strips_and_save_restores(tmp_path):
+    R, P = st.RLE, st.PDF
+    marked = [{"id": "1", "timestamp": "00:00:01,000 --> 00:00:02,000", "text_lines": [f"<i>{R}{HE}.{P}</i>", "plain"]},
+              {"id": "2", "timestamp": "00:00:03,000 --> 00:00:04,000", "text_lines": [f"{R}{HE}?"]}]  # not a pair
+    f = tmp_path / "Film.he.srt"
+    raw = st.srt_text(marked).encode("utf-8")
+    f.write_bytes(raw)
+    doc = st.load_subtitle(str(f))
+    assert doc.blocks[0]["text_lines"] == [f"<i>{HE}.</i>", "plain"]           # the table reads plain text
+    assert doc.blocks[1]["text_lines"] == [f"{R}{HE}?"]                        # other marks stay as they are
+    assert st.srt_text(doc.blocks).encode("utf-8") == raw                      # a Save writes them back unchanged
+    # a sync moves only the times
+    doc.blocks[0]["timestamp"] = "00:00:02,000 --> 00:00:03,000"
+    again = st.srt_text(doc.blocks)
+    assert again.replace("00:00:02,000 --> 00:00:03,000", "00:00:01,000 --> 00:00:02,000").encode("utf-8") == raw
+
+
+def test_rt1_marks_survive_sync_and_repair_saves(gui_app, tmp_path, monkeypatch):
+    app = gui_app
+    R, P = st.RLE, st.PDF
+    blocks = [{"id": "1", "timestamp": "00:00:01,000 --> 00:00:02,000",
+               "text_lines": ["Subtitles by explosiveskull www.OpenSubtitles.org"]}] + [
+        {"id": str(i), "timestamp": f"00:00:{2 * i:02d},000 --> 00:00:{2 * i:02d},900", "text_lines": [f"{R}{HE} {i}.{P}"]}
+        for i in range(2, 8)]
+    src = tmp_path / "Marks.he.srt"
+    src.write_bytes(st.srt_text(blocks).encode("utf-8"))
+    app._load_source_file(str(src))
+    app._select_sync_method("shift")
+    app._sh_var.set("1.0")
+    app.update()
+    app._sync_apply_btn.invoke()
+    out = tmp_path / "synced.srt"
+    app._sync_save_copy(str(out))
+    for w in list(app.winfo_children()):
+        if isinstance(w, st.tk.Toplevel):
+            w.destroy()
+    text = out.read_text(encoding="utf-8-sig")
+    assert text.count(R) == 6 and text.count(P) == 6                 # Apply + Save kept every mark
+    app._sync_undo()
+    monkeypatch.setattr(st.filedialog, "asksaveasfilename", lambda *a, **k: str(tmp_path / "repaired.srt"))
+    app._fix_all_btn.invoke()
+    app._fix_save_btn.invoke()
+    rep = (tmp_path / "repaired.srt").read_text(encoding="utf-8-sig")
+    assert rep.count(R) == 6 and "explosiveskull" not in rep          # Fix all + Save kept them too
+
+
+def test_rt1_old_code_page_falls_back_to_utf8():
+    text = st.srt_text(st.apply_rtl([{"id": "1", "timestamp": "00:00:01,000 --> 00:00:02,000",
+                                      "text_lines": [f"{HE}."]}], "smart"))
+    enc, note = st.output_encoding_for("same", "cp1255", text, True)
+    assert enc == "utf-8-sig" and note
+
+
+def test_rt1_worker_marks_only_right_to_left_targets(tmp_path, monkeypatch):
+    cls = _refusing(lambda u, k: False)
+    result, out, app, blocks = _run_worker(tmp_path, monkeypatch, cls)
+    assert st.RLE not in out.read_text(encoding="utf-8-sig")                   # no "rtl" in the run: as today
+    (tmp_path / "rtl").mkdir()
+    result2, out2, app2, _ = _run_worker(tmp_path / "rtl", monkeypatch, cls, rtl="smart")
+    text = out2.read_text(encoding="utf-8-sig")
+    lines = [l for l in text.splitlines() if l.startswith(st.RLE)]
+    assert result2["ok"] and len(lines) >= 12 and all(l.endswith(st.PDF) for l in lines)   # incl. the AI notice
+    back = st.load_subtitle(str(out2))
+    assert not any(st.RLE in l for b in back.blocks for l in b["text_lines"])          # reopened: plain text
+
+
+# ── v0.10.1 · SY1: sync to a video, its text track first ────────────
+
+def test_sy1_pick_sync_track():
+    tr = [{"n": 1, "text": True, "file": "a", "forced": True, "lines": 900},
+          {"n": 2, "text": True, "file": "b", "forced": False, "lines": 700, "default": False},
+          {"n": 3, "text": True, "file": "c", "forced": False, "lines": 812, "default": False},
+          {"n": 4, "text": False, "file": "", "forced": False, "lines": 0}]
+    assert st.pick_sync_track(tr)["n"] == 3                       # not forced, then the most lines
+    assert st.pick_sync_track([tr[0], tr[3]]) is None
+
+
+def _sy1_srt(shift_ms=0, n=90):
+    import random
+    rnd = random.Random(7)
+    t, out = 5000, []
+    for i in range(1, n + 1):
+        d = rnd.randint(900, 3200)
+        out.append(f"{i}\n{st.make_timestamp(t + shift_ms, t + d + shift_ms)}\nLine {i} of the film\n\n")
+        t += d + rnd.randint(200, 2600)
+    return "".join(out), t
+
+
+def _sy1_video(ff, tmp_path, name, track_srt, seconds, forced=False):
+    sub = tmp_path / (name + ".track.srt")
+    sub.write_text(track_srt, encoding="utf-8")
+    video = tmp_path / (name + ".mkv")
+    cmd = [ff["ffmpeg"], "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+           f"color=black:s=32x32:d={seconds}", "-f", "lavfi", "-i", f"sine=frequency=300:duration={seconds}",
+           "-i", str(sub), "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt",
+           "-metadata:s:s:0", "language=eng"] + (["-disposition:s:0", "forced"] if forced else []) + [str(video)]
+    rc, _o, err = st.srt_media.run(cmd, timeout=120)
+    if rc != 0:
+        pytest.skip(f"could not make a test MKV: {err[:200]}")
+    return video
+
+
+def test_sy1_syncs_to_the_videos_track_then_audio(gui_app, tmp_path):
+    ff = st.srt_media.find_ffmpeg()
+    if not ff or not st._has_numpy():
+        pytest.skip("FFmpeg or numpy not available")
+    st.srt_media.TRACK_CACHE = tmp_path / "track_cache"
+    st.srt_media.CACHE_DIR = tmp_path / "speech_cache"
+    ref_text, end = _sy1_srt(0)
+    late_text, _ = _sy1_srt(2000)                                 # the subtitle is 2.0 s late
+    video = _sy1_video(ff, tmp_path, "Film", ref_text, end // 1000 + 5)
+    src = tmp_path / "Film.en.srt"
+    src.write_text(late_text, encoding="utf-8")
+    app = gui_app
+    app._load_source_file(str(src))
+    app._set_video(str(video), probe=False)
+    app._video_analyse_with(ff, app.source_blocks)
+    assert _pump_until(app, lambda: app._sync_job is None, timeout=120)
+    a = app._auto
+    assert a and a["kind"] == "video_track", a and a.get("kind")
+    assert abs(a["res"].offset_ms + 2000) <= 60, a["res"].offset_ms
+    assert "English subtitle track" in a["track_label"]
+    app._select_sync_method("auto_video")
+    app.update()
+    assert app._sv_btn.winfo_exists() and app._sv_btn.cget("text").startswith("Fix it")
+    app._sv_btn.invoke()                                          # applies the shift in the app
+    rep = app._sync_report_text()
+    assert "To the video (its English subtitle track" in rep, rep[:400]
+    app._sync_undo()
+    # a video with only a forced track: the audio is used (as in v0.10.0)
+    v2 = _sy1_video(ff, tmp_path, "Forced", ref_text, end // 1000 + 5, forced=True)
+    app._auto = None
+    app._set_video(str(v2), probe=False)
+    app._video_analyse_with(ff, app.source_blocks)
+    assert _pump_until(app, lambda: app._sync_job is None, timeout=180)
+    assert app._auto is None or app._auto.get("kind") == "video"
+    assert any("no text subtitle track" in m or "using the audio" in m for m in
+               [r["msg"] for r in app._log_records])
+
+
+# ── v0.10.1 · AF2: drag and drop through WM_DROPFILES ───────────────
+
+def _send_hdrop(hwnd, paths):
+    """A synthetic drop (CLAUDE.md section 4: no real mouse drag): a DROPFILES block in global memory, sent as
+    WM_DROPFILES to the window; the window procedure reads it with DragQueryFileW and frees it with DragFinish."""
+    import ctypes
+    from ctypes import wintypes
+    k, u = ctypes.windll.kernel32, ctypes.windll.user32
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+    data = ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    header = (20).to_bytes(4, "little") + bytes(8) + bytes(4) + (1).to_bytes(4, "little")   # pFiles, pt, fNC, fWide
+    blob = header + data
+    h = k.GlobalAlloc(0x0042, len(blob))                         # GMEM_MOVEABLE | GMEM_ZEROINIT
+    ptr = k.GlobalLock(h)
+    ctypes.memmove(ptr, blob, len(blob))
+    k.GlobalUnlock(h)
+    u.SendMessageW(hwnd, 0x0233, h, None)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WM_DROPFILES is Windows only")
+def test_af2_drop_opens_the_file_and_no_tkinterdnd2(gui_app, tmp_path):
+    app = gui_app
+    assert _pump_until(app, lambda: app._file_drop is not None, timeout=10)
+    assert app._dnd_ok and app._file_drop.active
+    f = tmp_path / "Dropped Film.en.srt"
+    f.write_text(CV_SAMPLE, encoding="utf-8")
+    _send_hdrop(app._file_drop.hwnd, [str(f)])
+    assert _pump_until(app, lambda: app.input_path == str(f))       # opened just after the drop message
+    src = pathlib.Path(st.__file__).read_text(encoding="utf-8")
+    assert "import tkinterdnd2" not in src and "drop_target_register" not in src
+    assert all(name != "tkinterdnd2" for name, *_ in st.REQUIRED_PACKAGES)
+    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "tkinterdnd2" not in req
+
+
+def test_ly1_problem_summary_plurals():
+    ps = [{"kind": "ad_line"}, {"kind": "overlap"}, {"kind": "ad_line"}]
+    assert st.problem_summary(ps) == "2 ad lines, 1 overlap"
+    assert st.problem_summary([]) == ""
+    assert set(st.PROBLEM_SHORT) == set(st.PROBLEM_LABELS)
+
+
+AD_SAMPLE = ("1\n00:00:01,000 --> 00:00:03,000\nSubtitles by explosiveskull www.OpenSubtitles.org\n\n"
+             "2\n00:00:04,000 --> 00:00:06,000\nHello there.\n\n"
+             "3\n00:00:07,000 --> 00:00:09,000\nGoodbye.\n\n")
+
+
+def test_ly1_fix_tab_fix_all_undo(gui_app, tmp_path):
+    app = gui_app
+    src = tmp_path / "Ads.en.srt"
+    src.write_text(AD_SAMPLE, encoding="utf-8")
+    app._load_source_file(str(src))
+    before = [dict(b) for b in app.source_blocks]
+    assert app.problems and app._fix_tree.get_children()
+    assert app._fix_all_btn.cget("text") == f"Fix all ({len(app.problems)})"
+    assert str(app._fix_undo_btn.cget("state")) == "disabled" and str(app._fix_save_btn.cget("state")) == "disabled"
+    app._fix_all_btn.invoke()
+    assert app._repair_log and not app.problems and len(app.source_blocks) == 2
+    assert str(app._fix_undo_btn.cget("state")) == "normal" and str(app._fix_save_btn.cget("state")) == "normal"
+    app._fix_undo_btn.invoke()
+    assert [b["text_lines"] for b in app.source_blocks] == [b["text_lines"] for b in before]
+    assert app.problems and not app._repair_log and str(app._fix_undo_btn.cget("state")) == "disabled"
+
+
+def test_ly1_opening_a_file_keeps_the_service_tab(gui_app, tmp_path):
+    app = gui_app
+    src = tmp_path / "Ads.en.srt"
+    src.write_text(AD_SAMPLE, encoding="utf-8")
+    app.notebook.select(app.TAB_SYNC)
+    app._load_source_file(str(src))
+    assert app._current_tab_name() == "sync"         # someone who syncs stays on Sync
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+def test_ly1_fix_undo_blocked_after_sync_or_translation(gui_app, tmp_path):
+    app = gui_app
+    src = tmp_path / "Ads2.en.srt"
+    src.write_text(AD_SAMPLE, encoding="utf-8")
+    app._load_source_file(str(src))
+    app._fix_all_btn.invoke()
+    assert str(app._fix_undo_btn.cget("state")) == "normal"
+    app._select_sync_method("shift")                 # fix → shift: the times moved, Undo would undo the sync too
+    app._sh_var.set("1.0")
+    app.update()
+    app._sync_apply()
+    assert app.doc.time_maps and str(app._fix_undo_btn.cget("state")) == "disabled"
+    synced = [b["timestamp"] for b in app.source_blocks]
+    app._repair_undo()                               # refused: nothing changes
+    assert [b["timestamp"] for b in app.source_blocks] == synced and app._repair_log
+    app._sync_undo()
+    assert str(app._fix_undo_btn.cget("state")) == "normal"
+    app._tr_lines = {0: ["PT Hello there."]}         # fix → sample: the table rows point into the repaired list
+    app._update_fix_tab()
+    assert str(app._fix_undo_btn.cget("state")) == "disabled"
+    app._tr_lines = {}
+    app._select_sync_method("shift")
+    app._sh_var.set("0")
+
+
+def test_ly1_overview_cards_and_tabs(gui_app, tmp_path):
+    app = gui_app
+    src = tmp_path / "Ads.en.srt"
+    src.write_text(AD_SAMPLE, encoding="utf-8")
+    app._load_source_file(str(src))
+    cards = app._ov_cards
+    assert cards["fix"]["btn"].cget("text").startswith("Fix all (") and "ad line" in cards["fix"]["note"].cget("text")
+    assert cards["translate"]["btn"].cget("text").endswith("Start")
+    assert cards["sync"]["btn"].cget("text") == "Check sync"
+    assert [app.notebook.tab(i, "text").strip().split(" ", 1)[1] for i in range(6)] == \
+        ["Overview", "Translate", "Sync", "Fix", "Convert / Extract", "Log"]
+    for tab in (app.TAB_OVERVIEW, app.TAB_TRANSLATE):           # one table, shown in both tabs
+        app.notebook.select(tab)
+        app.update()
+        assert app._subs_frame.winfo_manager() == "pack"
+    app.notebook.select(app.TAB_SYNC)
+    app.update()
+    assert app._subs_frame.winfo_manager() == ""
+    assert app._current_tab_name() == "sync"
+    app._set_names("Ashley\nJack")
+    assert app._glossary_terms() == ["Ashley", "Jack"] and app._names_line.cget("text") == "2 names for this subtitle"
+    app._set_names("")
+    app.notebook.select(app.TAB_OVERVIEW)
+
+
+def test_ly1_stats_ass_tags_not_counted():
+    s = st.subtitle_stats([_blk(0, 2000, r"{\an8}{\i1}Top line{\i0}")])
+    assert s["longest_line"] == len("Top line") and s["italic"] == 1
+
+
+@needs_media
+def test_ly1_stats_on_test_media_are_plausible():
+    doc = st.load_subtitle(str(MEDIA / "Don't Let Go (2019) [1080p] [Horror].en.srt"))
+    s = st.subtitle_stats(doc.blocks)
+    assert s["blocks"] == len(doc.blocks) == 1316
+    assert 90 * 60_000 < s["length_ms"] < 110 * 60_000
+    assert 8 < s["avg_cps"] < 20 and 0 < s["longest_line"] <= 60 and s["words"] > 5000

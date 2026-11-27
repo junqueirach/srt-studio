@@ -16,8 +16,6 @@ sys.path.insert(0, str(ROOT))
 import srt_media as sm  # noqa: E402
 
 EXE = sm.EXE
-# The FFmpeg download is a Windows build (ffmpeg.exe, ffprobe.exe): its tests run on Windows only.
-windows_only = pytest.mark.skipif(sys.platform != "win32", reason="the FFmpeg download is a Windows build")
 
 
 def _fake_pair(folder):
@@ -75,7 +73,11 @@ def _leftovers(base):
     return sorted(p.name for p in base.iterdir())
 
 
-@windows_only
+WINDOWS_DOWNLOAD = pytest.mark.skipif(os.name != "nt", reason="the pinned FFmpeg zip holds Windows .exe files; "
+                                                               "Linux uses the system FFmpeg (LX1)")
+
+
+@WINDOWS_DOWNLOAD
 def test_download_keeps_only_the_tools(tmp_path):
     dest = tmp_path / "tools" / "ffmpeg"
     seen = []
@@ -105,7 +107,7 @@ def test_download_cancel_leaves_nothing_and_keeps_an_old_copy(tmp_path):
     assert (dest / f"ffmpeg{EXE}").read_bytes() == b"MZ"                  # the copy that was there is untouched
 
 
-@windows_only
+@WINDOWS_DOWNLOAD
 def test_download_that_does_not_run_is_not_installed(tmp_path):
     dest = tmp_path / "tools" / "ffmpeg"
 
@@ -116,7 +118,7 @@ def test_download_that_does_not_run_is_not_installed(tmp_path):
     assert _leftovers(tmp_path / "tools") == []
 
 
-@windows_only
+@WINDOWS_DOWNLOAD
 def test_download_from_a_local_http_server(tmp_path):
     from http.server import BaseHTTPRequestHandler, HTTPServer
 

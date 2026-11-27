@@ -21,6 +21,8 @@ import time
 import zipfile
 from pathlib import Path
 
+from srt_i18n import t as t_          # v0.10.1 · UI1: error texts in the interface language
+
 FFMPEG_BUILD = "n8.1.3 LGPL (BtbN FFmpeg-Builds, autobuild-2026-09-30)"
 FFMPEG_URL = ("https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/"
               "ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1.zip")
@@ -29,6 +31,7 @@ FFMPEG_SHA256 = "3e47bda1607740550141e37c0e49d1e5182b34699f15adfd137ee266d346811
 FFMPEG_LICENCE = "LGPL v2.1 or later"
 TOOLS_DIR = Path.home() / ".srt_studio" / "tools" / "ffmpeg"
 EXE = ".exe" if os.name == "nt" else ""
+CAN_DOWNLOAD = os.name == "nt"          # v0.10.1 (LX1): the pinned build is for Windows; Linux uses the system FFmpeg
 CHUNK = 1 << 16
 
 
@@ -100,7 +103,7 @@ def run(cmd, timeout: float = 60, cancel=None, popen_fn=None) -> tuple:
             raise Cancelled()
         if time.time() > end:
             kill(proc)
-            raise MediaError(f"{Path(cmd[0]).name} did not finish within {timeout:.0f} s")
+            raise MediaError(t_('media_run.p0_did_not_finish_within_timeout', p0=Path(cmd[0]).name, timeout=timeout))
         time.sleep(0.1)
     for t in readers:
         t.join(2)
@@ -120,10 +123,10 @@ def ffmpeg_version(ff: dict, popen_fn=None) -> str:
     try:
         rc, out, err = run([ff["ffmpeg"], "-hide_banner", "-version"], timeout=20, popen_fn=popen_fn)
     except OSError as e:
-        raise MediaError(f"FFmpeg does not start: {e}") from e
+        raise MediaError(t_('media_ffmpeg_version.ffmpeg_does_not_start_e', e=e)) from e
     line = (out.decode("utf-8", "replace") or err).strip().splitlines()[:1]
     if rc != 0 or not line or "version" not in line[0]:
-        raise MediaError(f"FFmpeg does not run properly (exit code {rc})")
+        raise MediaError(t_('media_ffmpeg_version.ffmpeg_does_not_run_properly_exit', rc=rc))
     return line[0]
 
 
@@ -164,8 +167,7 @@ def download_ffmpeg(dest: Path = None, url: str = FFMPEG_URL, sha256: str = FFMP
                 if progress:
                     progress(done, total)
         if h.hexdigest().lower() != sha256.lower():
-            raise MediaError("The downloaded file is not the expected one (SHA-256 does not match). It was "
-                             "deleted. Try again later, or choose an ffmpeg.exe you already have.")
+            raise MediaError(t_('media_download_ffmpeg.the_downloaded_file_is_not_the'))
         staging = Path(tempfile.mkdtemp(prefix="ffmpeg-new-", dir=str(dest.parent)))
         with zipfile.ZipFile(part) as z:
             names = z.namelist()
@@ -186,7 +188,7 @@ def download_ffmpeg(dest: Path = None, url: str = FFMPEG_URL, sha256: str = FFMP
                     shutil.copyfileobj(src, out, CHUNK)
         ff = find_ffmpeg(tools_dir=staging, path_env="")
         if not ff:
-            raise MediaError("The download does not contain ffmpeg.exe and ffprobe.exe.")
+            raise MediaError(t_('media_download_ffmpeg.the_download_does_not_contain_ffmpeg'))
         (verify or ffmpeg_version)(ff)
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True)
@@ -209,7 +211,7 @@ def probe(ff: dict, path: str, timeout: float = 60, popen_fn=None) -> dict:
     cmd = [ff["ffprobe"], "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)]
     rc, out, err = run(cmd, timeout=timeout, popen_fn=popen_fn)
     if rc != 0:
-        raise MediaError(f"ffprobe cannot read {Path(path).name}: {err.strip()[-300:]}")
+        raise MediaError(t_('media_probe.ffprobe_cannot_read_p0_p1', p0=Path(path).name, p1=err.strip()[-300:]))
     return parse_probe(out)
 
 
@@ -339,9 +341,9 @@ def detect_speech(ff: dict, video: str, stream_index=None, duration_ms=None, pro
     reader.join(2)
     if proc.returncode not in (0, None) and not energy:
         msg = (err[0] if err else b"").decode("utf-8", "replace").strip()[-300:]
-        raise MediaError(f"FFmpeg could not read the audio of {Path(video).name}: {msg or 'no audio track?'}")
+        raise MediaError(t_('media_detect_speech.ffmpeg_could_not_read_the_audio', p0=Path(video).name, p1=msg or 'no audio track?'))
     if not energy:
-        raise MediaError(f"{Path(video).name} has no audio to compare with.")
+        raise MediaError(t_('media_detect_speech.p0_has_no_audio_to_compare', p0=Path(video).name))
     f = np.array(flags, dtype=bool) if vad is not None else energy_flags(energy)
     return {"times": speech_runs(f), "detector": "webrtcvad" if vad is not None else "energy",
             "channel": channel_mode(channels), "length_ms": len(energy) * VAD_FRAME_MS, "elapsed": time.time() - t0}
@@ -405,8 +407,7 @@ def subtitle_tracks(info: dict) -> list:
                     "title": title, "forced": bool(s.get("forced")), "default": bool(s.get("default")),
                     "sdh": bool(s.get("hearing_impaired")) or any(w in title.upper() for w in ("SDH", "CC", "HI)")),
                     "text": text, "ext": TEXT_SUB_CODECS.get(codec, ""),
-                    "note": "" if text else f"{PICTURE_SUB_CODECS.get(codec, codec or 'unknown')} is a picture "
-                                            "subtitle: it needs text recognition (OCR), which is not supported"})
+                    "note": "" if text else t_('media_subtitle_tracks.p0_is_a_picture_subtitle_it', p0=PICTURE_SUB_CODECS.get(codec, codec or 'unknown'))})
     return out
 
 
@@ -451,5 +452,5 @@ def extract_tracks(ff: dict, video: str, tracks: list, out_dir: Path = None, tim
                 except OSError:
                     pass
         if rc != 0 and not any(paths[t["index"]].exists() for t in todo):
-            raise MediaError(f"FFmpeg could not extract the subtitles of {Path(video).name}: {err.strip()[-300:]}")
+            raise MediaError(t_('media_extract_tracks.ffmpeg_could_not_extract_the_subtitles', p0=Path(video).name, p1=err.strip()[-300:]))
     return {i: str(p) for i, p in paths.items() if p.exists()}

@@ -2,7 +2,38 @@
 
 All notable changes to SRT Studio (SRT Translator until v0.8.1). Dates are release dates.
 
-## v0.10.0 — 2026-10-18
+## v0.10.1 — not released yet
+
+A new layout with one tab per service, Convert / Extract, and fixes for old encodings, refused lines, right-to-left output and sync to a video.
+
+### Added
+- **New layout**: the left side shows only the subtitle — its file and chips, **At a glance** (length, words, average reading speed, blocks too fast, longest line, overlaps and short gaps, italic and sound labels, speakers), **Status** (sync, source check, translation, each with a link to its tab) and **Linked files** (video, reference, context). Before a file is open it offers Open… and Sub from video…, the recent files and what the app does
+- **One tab per service** (Ctrl+1…6): **Overview** (a card per service with its state and the next step: Check sync, Fix all, Start, Convert…, above the Subtitles table), **Translate** (languages, engine, options, Names, cost, Start and Sample beside the table), **Sync**, **Fix** (problems by kind, Fix all, **Undo**, Save repaired copy…), **Convert / Extract**, **Log**. The app opens on the tab used last; opening a file keeps the tab you are on
+- **Convert / Extract**: save the open subtitle as SRT, ASS, SSA, WebVTT, MicroDVD, MPL2, TMP, TTML or JSON with a preview and a **Lost or changed** list (positions, colours, signs and drawings dropped by SRT-like formats); convert **several files or a folder** at once (an existing file is never overwritten); read JSON, DFXP/XML, SBV and, through FFmpeg, LRC, SubViewer, MPSub, SCC, Spruce STL, RealText, JACOsub, PJS and AQTitle; **extract** a video's subtitle tracks (tick one or more, any output format, named `<video>.<language>[.forced].<ext>`). The toolbar's **Sub from video…** opens it
+- **Progress line** under the toolbar (blue as a job goes, a moving segment when its length is unknown, green when done, red after a failure until the Log is opened) and a **blinking dot** on the tab of the running service and on Log (amber / red after a warning / error)
+- **Log tab**: each line with its time and source (TRANSLATE, SYNC, FIX, VIDEO, FFMPEG…), filters All / Warnings / Errors / This run only, Copy and Save log… (the lines shown); 20,000-line cap; API keys never appear
+- **Interface in English, Portuguese (Brazil) and Spanish** (Settings → General → Interface language): *Same as Windows* by default (any Portuguese Windows → Portuguese (Brazil), any Spanish → Spanish, otherwise English); a change applies after a restart (**Restart now**). Every window, message, report and the whole Help are translated; the prompts sent to the model, the saved files and the AI notice stay exactly as before (tested: the same bytes in every language). New setting `ui_language`; new modules `srt_i18n.py` and `srt_i18n_catalog.py`
+- **Right-to-left output** (Settings → Output): direction marks for Hebrew and Arabic translations — Smart (recommended), Basic players, Off. Only the saved translation gets marks; sync and repair never add or remove them
+- **Linux**: a Linux download (`SRT-Studio-<version>-linux-x64.tar.gz`, built by GitHub Actions on Ubuntu 22.04) and the `SRT Studio.sh` launcher to run from source. On Linux FFmpeg comes from the system (the app says how to install it instead of offering the Windows download), folders open in the file manager (`xdg-open`), the interface language and number marks follow the locale, fixed-width text uses the Monospace font, and colour emoji fonts are skipped on Tk before 8.6.13 (they crash Tk there, as found in MediaClinic). Drag and drop stays Windows-only. All tests run on Ubuntu in CI
+- New settings: `window.layout`, `convert`, `encoding_choices`, `rtl_output`
+
+### Changed
+- **Old encodings**: files without a byte-order mark that are not UTF-8 are read with the best of the Windows code pages 1250–1256 (scored per language) instead of the first that decodes; when the app is not sure, it shows the possible readings with a line where they differ and you pick one (kept for that file). UTF-8, UTF-16 and every file of the test set read exactly as before
+- **A line the model declines no longer stops the run**: the batch is resent, then split down to that line, which is tried once without the context file; if still declined it stays in the original language, is flagged "refused" and is listed in the finish message
+- **Sync to the video** first tries the video's own text subtitle track (any language, usually exact) and uses the audio otherwise; the result and the report say which. A checkbox keeps the audio
+- **Drag and drop** through Windows' WM_DROPFILES; **tkinterdnd2 is no longer used** (its drop target could hang the next start after a hard kill)
+- The separate **Cancel** button is gone: Start becomes **■ Stop** during a run or a Sample
+- **Status line** taller with larger text
+- The decimal and thousands marks of the numbers on screen, and the month names, follow the Windows region setting
+- **The Windows exe is built with Nuitka** instead of PyInstaller (some antivirus engines flag every PyInstaller exe). The app recognises the Nuitka build as an exe (`__compiled__`): no pip-install offer, About says "Windows exe", Restart now starts the exe
+
+### Fixed (found while building)
+- Convert: a file with no subtitle blocks no longer produces an empty output file
+- Convert after a sync or Fix all writes the subtitle as it is in the app (it wrote the file as loaded); a repeated batch no longer overwrites its own `.converted` file
+- Settings: the window was too short, so the Close button was hidden; the "SUBTITLES TABLE" heading of the Help had a short underline
+- Portuguese window at 1100 × 700: the Overview cards resized each other without end and the window froze; a few Portuguese / Spanish texts were cut (Fix tab, status chips)
+
+## v0.10.0 — not released yet
 
 Sync: fix the timing of a subtitle, against another subtitle, the video's audio or a track inside a video; and subtitles taken straight from MKV/MP4.
 
@@ -33,6 +64,10 @@ Sync: fix the timing of a subtitle, against another subtitle, the video's audio 
   (speech detection also hears music and effects). For another version of the film, sync to a subtitle of that version
 - Random errors of single lines (±0.15–0.3 s) are not found against a subtitle in another language: two good subtitles
   already differ by about 0.06–0.14 s per line. With a reference that shares the timing they are found and fixed
+
+### Changed
+- `tools/gui_harness.py` captures each window with `PrintWindow` when a screen grab is not possible (Remote Desktop)
+- The tests find `test media` next to the project folder (or `SRT_STUDIO_MEDIA`) instead of a fixed path
 
 ## v0.9.1 — 2026-10-16
 

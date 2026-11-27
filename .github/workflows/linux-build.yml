@@ -1,0 +1,66 @@
+# v0.10.1 LX1 — the Linux download, built by GitHub Actions (as MediaClinic's linux-build.yml).
+# Runs on a push to a pre-<version> branch (CI first, before the Windows exe is compiled), on a version tag, or by
+# hand (Actions → Linux build → Run workflow; GitHub offers that only once this file is on main), and leaves
+# SRT-Studio-<version>-linux-x64.tar.gz + .sha256 as a build artifact (it publishes nothing by itself).
+# Linux stays on PyInstaller: the antivirus flags that moved the Windows exe to Nuitka are about Windows exes.
+name: Linux build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["pre-*"]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The oldest Ubuntu runner GitHub offers: a binary runs on this glibc (2.35) and on newer distributions only.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: System packages (Tk, virtual display, FFmpeg)
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb ffmpeg
+      - name: Python packages
+        run: pip install -r requirements.txt pyinstaller==6.11.1 pytest pyflakes jsonschema
+      - name: Tests from source (virtual display; Tk 8.6.12 here, the colour-font guard is on)
+        run: xvfb-run -a python -m pytest tests -v
+      - name: Version from the source
+        id: v
+        run: |
+          echo "version=$(python -c "import re; print(re.search(r'APP_VERSION = \"v?([^\"]+)\"', open('srt_studio.py', encoding='utf-8').read()).group(1))")" >> "$GITHUB_OUTPUT"
+      - name: Build (PyInstaller, one folder)
+        run: |
+          # webrtcvad-wheels installs the module webrtcvad under another distribution name; the contrib hook asks
+          # for the metadata of 'webrtcvad' and fails (seen in the v0.10.0 Windows build): use our own hook.
+          mkdir -p hooks
+          printf 'from PyInstaller.utils.hooks import copy_metadata\ndatas = copy_metadata("webrtcvad-wheels")\n' > hooks/hook-webrtcvad.py
+          pyinstaller --noconfirm --clean --windowed --name "SRT Studio" --additional-hooks-dir hooks \
+            --add-data "assets:assets" \
+            --collect-all anthropic --collect-all certifi --collect-all pysubs2 --collect-all numpy --collect-all webrtcvad \
+            --hidden-import srt_sync --hidden-import srt_media --hidden-import srt_i18n --hidden-import srt_i18n_catalog \
+            srt_studio.py
+          cp LICENSE README.md "SRT Studio.sh" pricing.example.json "dist/SRT Studio/"
+      - name: Smoke test (the binary starts and is still running after 20 s)
+        run: |
+          export HOME="$RUNNER_TEMP/srt_home"
+          mkdir -p "$HOME"
+          set +e
+          timeout 20 xvfb-run -a "dist/SRT Studio/SRT Studio"
+          rc=$?
+          set -e
+          if [ "$rc" -ne 124 ]; then echo "SRT Studio exited early (code $rc)"; exit 1; fi
+      - name: Package (.tar.gz + .sha256)
+        run: |
+          N="SRT-Studio-${{ steps.v.outputs.version }}-linux-x64.tar.gz"
+          tar -C dist -czf "$N" "SRT Studio"
+          sha256sum "$N" > "$N.sha256"
+          cat "$N.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SRT-Studio-linux-x64
+          path: SRT-Studio-*-linux-x64.tar.gz*

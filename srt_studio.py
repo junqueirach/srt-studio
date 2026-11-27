@@ -1,13 +1,33 @@
 #!/usr/bin/env python3
 """
 ╔═══════════════════════════════════════════════════════════╗
-║          SRT Studio  v0.10.0 — Desktop GUI                ║
+║          SRT Studio  v0.10.1 — Desktop GUI                ║
 ║     (formerly SRT Subtitle Translator, renamed in 0.9.0)  ║
 ║  Subtitle translation and repair, structure preserved:    ║
 ║  SRT · ASS/SSA · WebVTT · MicroDVD · SAMI · TTML          ║
 ║  Engines: Claude API · MyMemory (free)                    ║
 ║  Author:  Luiz Junqueira & Claude AI                      ║
 ╚═══════════════════════════════════════════════════════════╝
+
+v0.10.1 changes (layout, Convert / Extract, fixes, interface languages):
+  • LY1 new layout: the left side shows the subtitle, its numbers (At a glance),
+    its status and linked files; one tab per service on the right (Overview
+    with a card per service, Translate, Sync, Fix, Convert / Extract, Log);
+    one Subtitles table shown in Overview and Translate; Names in a window;
+    Fix tab with Undo; Start becomes Stop (no Cancel button); Ctrl+1…6
+  • SB1 larger status line · PG1 progress line under the toolbar + activity dots
+    on the tabs · LG1 Log tab with sources, filters, Copy, Save (keys masked)
+  • CV1 Convert / Extract: every text format pysubs2 writes, more read through
+    FFmpeg, many files at once, subtitle tracks out of a video
+  • EN1 old Windows code pages scored per language, a question when unsure
+  • RF1 a line the model declines no longer stops the run
+  • RT1 right-to-left output (direction marks) for Hebrew and Arabic
+  • SY1 sync to a video tries its text subtitle track before the audio
+  • AF2 drag and drop through WM_DROPFILES (tkinterdnd2 removed)
+  • UI1 interface in English, Portuguese (Brazil) and Spanish: Settings → General
+    → Interface language (Same as Windows by default; Restart now), the Help too;
+    numbers and month names follow Windows; prompts, files and the AI notice are
+    never affected (srt_i18n.py + srt_i18n_catalog.py)
 
 v0.10.0 changes (sync):
   • Sync tab (between Names and Log): Automatic, Check and Fine-tune
@@ -108,6 +128,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -122,7 +143,7 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 # VERSION
 # ═══════════════════════════════════════════════════════════════════════
 
-APP_VERSION = "v0.10.0"
+APP_VERSION = "v0.10.1"
 APP_NAME    = "SRT Studio"          # formerly "SRT Subtitle Translator" (renamed in v0.9.0)
 APP_TITLE   = f"{APP_NAME}  {APP_VERSION}"
 APP_ID      = "SRTStudio.App"       # Windows taskbar identity (icon grouping)
@@ -131,24 +152,98 @@ APP_CONTACT  = "junqueira.ch@gmail.com"
 APP_REPO_URL = "https://github.com/junqueirach/srt-studio"
 APP_REDDIT   = "https://www.reddit.com/r/SRTStudio/"
 APP_LICENCE  = "MIT"
-APP_TAGLINE  = "Translate and repair subtitle files while keeping every timing and line break intact."
-APP_FEATURES = [   # About window (X5); keep in line with the README "What it does"
-    "Opens SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, TTML and MPL2",
-    "Translates into 32 languages with Claude (your own API key) or MyMemory (free)",
-    "Keeps timings, line counts and ASS styles, and reads the saved file back to verify it",
-    "Finds and repairs timing, numbering and ad/credit-line problems",
-    "Shows the estimated cost before a run and the real cost after",
-    "Keeps character names and hearing-impaired cues; can use a context file (same film in another language)",
-    "Adds a short \"translated by AI\" notice in the target language",
-    "Syncs subtitles to another subtitle or to the video (video tools: FFmpeg, LGPL, downloaded on demand)",
-]
-IS_FROZEN   = bool(getattr(sys, "frozen", False))
-APP_DIR     = Path(sys.executable).parent if IS_FROZEN else Path(__file__).resolve().parent
+IS_COMPILED = "__compiled__" in globals()   # v0.10.1 (NB1): Nuitka sets no sys.frozen; it defines __compiled__
+IS_FROZEN   = bool(getattr(sys, "frozen", False)) or IS_COMPILED
+APP_DIR    = Path(sys.executable).parent if IS_FROZEN else Path(__file__).resolve().parent
 
 if not IS_FROZEN and str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))      # srt_sync.py sits next to this file
 import srt_sync  # noqa: E402  (v0.10.0: the timing core for sync, pure functions)
 import srt_media  # noqa: E402  (v0.10.0: FFmpeg on demand, ffprobe, audio for sync to the video)
+import srt_i18n  # noqa: E402  (v0.10.1 · UI1: interface languages)
+from srt_i18n import t as t_, english, num, date_ui  # noqa: E402
+
+# v0.10.1 (LX1, as MediaClinic v0.20.2 LX2) — Linux start-up crash with colour emoji fonts.
+# Tk before 8.6.13 on X11 (Ubuntu 22.04: Tk 8.6.12 + Xft) crashes (segmentation fault in XSync, under
+# Tk_AllocFontFromObj) when a colour font (Noto Color Emoji) was loaded and the next font is loaded before the window
+# is drawn; the tab and card glyphs (⏱ 文 ⚠ ■) can load one. Before the first Tk window, fontconfig is told to skip
+# colour fonts for this process. SRT_STUDIO_COLOR_EMOJI=1 keeps colour fonts, =0 skips them on any Tk; an own
+# FONTCONFIG_FILE is never replaced. Windows and macOS: nothing changes.
+_FC_NO_COLOUR_XML = """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <include ignore_missing="yes">{conf}</include>
+  <selectfont><rejectfont>
+    <pattern><patelt name="color"><bool>true</bool></patelt></pattern>
+  </rejectfont></selectfont>
+</fontconfig>
+"""
+
+
+def _tk_version_tuple(text) -> tuple:
+    """'8.6.12' → (8, 6, 12); missing or odd parts are 0."""
+    out = []
+    for part in str(text).split(".")[:3]:
+        digits = ""
+        for ch in part:
+            if not ch.isdigit():
+                break
+            digits += ch
+        out.append(int(digits) if digits else 0)
+    return tuple(out + [0] * (3 - len(out)))
+
+
+def x11_skip_colour_fonts(environ=None, platform=None, patchlevel=None, system_conf="/etc/fonts/fonts.conf",
+                          folder=None):
+    """Point FONTCONFIG_FILE at a config that includes the system one and rejects colour fonts, when Tk would crash
+    on them. Returns the file written, or None (nothing changed). Call it before the first tk.Tk()."""
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    if platform.startswith(("win", "cygwin", "darwin")):
+        return None
+    if environ.get("FONTCONFIG_FILE"):
+        return None                                          # the user's own font config is left alone
+    choice = environ.get("SRT_STUDIO_COLOR_EMOJI", "").strip()
+    if choice == "1":
+        return None
+    if choice != "0":
+        if patchlevel is None:
+            try:
+                patchlevel = tk.Tcl().eval("info patchlevel")  # Tcl only: no display, no fonts loaded yet
+            except Exception:
+                return None
+        if _tk_version_tuple(patchlevel) >= (8, 6, 13):
+            return None
+    if not os.path.isfile(system_conf):
+        return None                                          # without the system config there would be no fonts
+    try:
+        from xml.sax.saxutils import escape
+        fd, path = tempfile.mkstemp(prefix="srt-studio-fonts-", suffix=".conf", dir=folder)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(_FC_NO_COLOUR_XML.format(conf=escape(system_conf)))
+    except OSError:
+        return None
+    environ["FONTCONFIG_FILE"] = path
+    return path
+
+
+_FC_SKIP_COLOUR_FILE = x11_skip_colour_fonts()               # before any Tk window (the tests import first)
+
+# UI1: the interface language is set once, here, before the texts below and the tables further down are built
+# (a change in Settings applies after a restart). Same file as CONFIG_PATH; only 'ui_language' is read.
+srt_i18n.boot_language(Path.home() / ".srt_studio_config.json")
+
+APP_TAGLINE  =t_('tables.translate_and_repair_subtitle_files_while')
+APP_FEATURES = [   # About window (X5); keep in line with the README "What it does"
+    t_('tables.opens_srt_ass_ssa_webvtt_microdvd'),
+    t_('tables.translates_into_32_languages_with_claude'),
+    t_('tables.keeps_timings_line_counts_and_ass'),
+    t_('tables.finds_and_repairs_timing_numbering_and'),
+    t_('tables.shows_the_estimated_cost_before_a'),
+    t_('tables.keeps_character_names_and_hearing_impaired'),
+    t_('tables.adds_a_short_translated_by_ai'),
+    t_('tables.syncs_subtitles_to_another_subtitle_or'),
+]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -157,12 +252,11 @@ import srt_media  # noqa: E402  (v0.10.0: FFmpeg on demand, ffprobe, audio for s
 
 REQUIRED_PACKAGES = [
     # (import name, pip name, why)
-    ("requests",    "requests",    "MyMemory engine and pricing download"),
-    ("anthropic",   "anthropic",   "Claude API engine"),
-    ("pysubs2",     "pysubs2",     "subtitle formats other than SRT (ASS, SSA, WebVTT, MicroDVD…)"),
-    ("tkinterdnd2", "tkinterdnd2", "drag and drop of files onto the window"),
-    ("numpy",       "numpy",       "sync to another subtitle or to the video (v0.10.0)"),
-    ("webrtcvad",   "webrtcvad-wheels", "speech detection for sync to the video's audio (v0.10.0)"),
+    ("requests",    "requests",    t_('tables.mymemory_engine_and_pricing_download')),
+    ("anthropic",   "anthropic",   t_('tables.claude_api_engine')),
+    ("pysubs2",     "pysubs2",     t_('tables.subtitle_formats_other_than_srt_ass')),
+    ("numpy",       "numpy",       t_('tables.sync_to_another_subtitle_or_to')),
+    ("webrtcvad",   "webrtcvad-wheels", t_('tables.speech_detection_for_sync_to_the')),
 ]
 
 
@@ -196,10 +290,10 @@ def ensure_dependencies(parent=None) -> list:
         return [m[0] for m in missing]
     names = ", ".join(pip for _, pip, _ in missing)
     ok = messagebox.askyesno(
-        "Install dependencies",
-        f"{APP_TITLE} needs these Python packages:\n\n"
+        t_('ensure_dependencies.install_dependencies'),
+        t_('ensure_dependencies.app_title_needs_these_python_packages', APP_TITLE=APP_TITLE)
         + "\n".join(f"  • {pip}  ({why})" for _, pip, why in missing)
-        + f"\n\nInstall now with pip?  (python -m pip install {names})",
+        + t_('ensure_dependencies.install_now_with_pip_python_m', names=names),
         parent=parent)
     if not ok:
         return [m[0] for m in missing]
@@ -208,9 +302,8 @@ def ensure_dependencies(parent=None) -> list:
         done, out = _pip_install(pip)
         if not done or _try_import(imp) is None:
             still.append(imp)
-            messagebox.showerror("Install failed",
-                                 f"Could not install '{pip}'.\n\n{out}\n\n"
-                                 f"Try manually:  python -m pip install {pip}", parent=parent)
+            messagebox.showerror(t_('ensure_dependencies.install_failed'),
+                                 t_('ensure_dependencies.could_not_install_pip_out_try', pip=pip, out=out), parent=parent)
     return still
 
 
@@ -294,10 +387,9 @@ def load_config() -> dict:
             try:
                 if not backup.exists():
                     backup.write_bytes(CONFIG_PATH.read_bytes())
-                CONFIG_WARNINGS.append(f"Settings file could not be read ({e}). A copy was kept as "
-                                       f"{backup.name}; the app started with default settings.")
+                CONFIG_WARNINGS.append(t_('load_config.settings_file_could_not_be_read', e=e, p0=backup.name))
             except OSError:
-                CONFIG_WARNINGS.append(f"Settings file could not be read ({e}); default settings used.")
+                CONFIG_WARNINGS.append(t_('load_config.settings_file_could_not_be_read_2', e=e))
             return {}
 
 
@@ -314,9 +406,9 @@ def _import_old_config():
         data["config_version"] = CONFIG_VERSION
         data["imported_from"] = str(old)
         _atomic_write_text(CONFIG_PATH, json.dumps(data, indent=2))
-        CONFIG_WARNINGS.append(f"Settings imported from {old.name} (SRT Translator). The old file was kept.")
+        CONFIG_WARNINGS.append(t_('import_old_config.settings_imported_from_p0_srt_translator', p0=old.name))
     except Exception as e:
-        CONFIG_WARNINGS.append(f"Could not import the settings of SRT Translator ({old.name}): {e}")
+        CONFIG_WARNINGS.append(t_('import_old_config.could_not_import_the_settings_of', p0=old.name, e=e))
 
 
 def save_config(data: dict):
@@ -328,7 +420,7 @@ def save_config(data: dict):
             existing["config_version"] = CONFIG_VERSION
             _atomic_write_text(CONFIG_PATH, json.dumps(existing, indent=2))
         except Exception as e:
-            CONFIG_WARNINGS.append(f"Settings could not be saved: {e}")
+            CONFIG_WARNINGS.append(t_('save_config.settings_could_not_be_saved_e', e=e))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -368,16 +460,105 @@ COLORS = {   # v0.9.0 palette (approved mockup)
     "timeline_bg":  "#151d2a", "lane_bg":      "#1c2635", "verdict_warn_sub": "#cdbf9a",   # v0.10.0 Sync tab
 }
 
+# LX1: "Consolas" is not on Linux and fontconfig would give a proportional font; "Monospace" is its fixed-width alias.
+# "Segoe UI" needs no mapping: fontconfig gives the desktop's sans-serif font for it.
+MONO = "Consolas" if os.name == "nt" else "Monospace"
 FONTS = {
     "title":   ("Segoe UI", 16, "bold"),
     "heading": ("Segoe UI", 12, "bold"),
     "body":    ("Segoe UI", 11),
     "small":   ("Segoe UI", 10),
     "tiny":    ("Segoe UI", 9),
-    "mono":    ("Consolas", 10),
-    "mono_sm": ("Consolas", 9),
+    "mono":    (MONO, 10),
+    "mono_sm": (MONO, 9),
     "badge":   ("Segoe UI", 8, "bold"),
+    "status":  ("Segoe UI", 10),          # v0.10.1 (SB1): the status line, ≈ 13.5 px at 100 % (was "tiny", 12 px)
+    "status_mono": (MONO, 10),
 }
+STATUS_BAR_PX = 34                        # v0.10.1 (SB1): was 30
+PROGRESS_LINE_PX = 3                      # v0.10.1 (PG1): the line under the toolbar
+DONE_FLASH_S = 2.0                        # green "done" shows this long, then the line is empty again
+BLINK_MS = 550                            # the activity dot on a tab
+
+
+def progress_line_state(jobs: dict, flash, now: float) -> tuple:
+    """v0.10.1 (PG1): what the line under the toolbar shows. jobs: key → {"pct": float|None, "t": started};
+    flash: None, ("done", until) or ("fail", None). → ("bar", pct) | ("slide", None) | ("done"|"fail"|"idle", None).
+    The newest running job wins; a failure stays red until the Log is opened or a new job starts."""
+    if jobs:
+        newest = max(jobs.values(), key=lambda j: j["t"])
+        return ("bar", newest["pct"]) if newest["pct"] is not None else ("slide", None)
+    if flash:
+        kind, until = flash
+        if kind == "done" and until is not None and now >= until:
+            return ("idle", None)
+        return (kind, None)
+    return ("idle", None)
+
+
+def tab_dots(jobs: dict, log_unread, log_tab: int) -> dict:
+    """v0.10.1 (PG1): tab index → "blue" (blinks), "amber" or "red". The running service's tab is blue; the Log tab is
+    blue while lines arrive during a job, amber after a warning, red after an error (until the Log is opened)."""
+    dots = {j["tab"]: "blue" for j in jobs.values() if j.get("tab") is not None}
+    if log_unread == "error":
+        dots[log_tab] = "red"
+    elif log_unread == "warn":
+        dots[log_tab] = "amber"
+    elif log_unread == "info" and jobs:
+        dots[log_tab] = "blue"
+    return dots
+
+
+LOG_CAP = 20_000                          # v0.10.1 (LG1): lines kept in the Log tab (oldest dropped)
+LOG_JOB_SOURCE = {"translate": "TRANSLATE", "sync": "SYNC", "tracks": "VIDEO", "ffmpeg": "FFMPEG", "names": "NAMES",
+                  "convert": "CONVERT"}
+_LOG_PREFIX_SOURCE = (("Repair", "FIX"), ("Source check", "FIX"), ("Backup written", "FILE"), ("Sync", "SYNC"),
+                      ("Synced", "SYNC"), ("Check a folder", "SYNC"), ("FFmpeg", "FFMPEG"), ("Auto-detect names", "NAMES"),
+                      ("Names", "NAMES"), ("Loaded", "FILE"), ("Detected", "FILE"), ("Repaired copy", "FIX"),
+                      ("Track", "VIDEO"), ("Video", "VIDEO"), ("Convert", "CONVERT"), ("Extract", "CONVERT"))
+_SECRET_RE = re.compile(r"\b(sk-ant-[A-Za-z0-9]{0,6})[A-Za-z0-9_\-]{6,}")
+
+
+def log_source(message: str, jobs: dict) -> str:
+    """v0.10.1 (LG1): the source tag of a log line: from its first words, else from the newest running job."""
+    m = english(message).lstrip()                     # UI1: the English text decides, whatever the language
+    for prefix, src in _LOG_PREFIX_SOURCE:
+        if m.startswith(prefix):
+            return src
+    if jobs:
+        key = max(jobs, key=lambda k: jobs[k]["t"])
+        return LOG_JOB_SOURCE.get(key, "APP")
+    return "APP"
+
+
+def scrub_secrets(text: str) -> str:
+    """API keys never reach the Log, a saved log or a copy (LG1): 'sk-ant-api03-…' keeps only its first letters."""
+    return _SECRET_RE.sub(lambda mm: mm.group(1) + "…", text)
+
+
+def log_line_passes(rec: dict, mode: str, run: int) -> bool:
+    """Filters of the Log tab: all | warn (warnings and errors) | error | run (this run only)."""
+    if mode == "warn":
+        return rec["tag"] in ("warn", "error")
+    if mode == "error":
+        return rec["tag"] == "error"
+    if mode == "run":
+        return rec["run"] == run
+    return True
+
+
+def windows_animations_on() -> bool:
+    """Windows 'Show animations' (SPI_GETCLIENTAREAANIMATION). Off → the dot stays still and nothing slides."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        val = ctypes.c_int(1)
+        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(val), 0):
+            return bool(val.value)
+    except Exception:
+        pass
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -409,28 +590,177 @@ def _sniff_utf16(raw: bytes):
 
 def decode_subtitle_bytes(raw: bytes) -> tuple:
     """(text, encoding_name). Byte-order marks first (UTF-8, UTF-16 and UTF-32, as Windows Notepad's
-    "Unicode" saves), then UTF-16 without a mark, then UTF-8 and the Western codepages."""
+    "Unicode" saves), then UTF-16 without a mark, then UTF-8, then the best of the Windows code pages 1250–1256
+    (v0.10.1 · EN1: scored per language instead of 'the first that decodes')."""
+    info = read_encoding(raw)
+    return info["text"], info["enc"]
+
+
+# ── v0.10.1 · EN1: old code pages scored per language ────────────────
+CODEPAGES = ["cp1252", "cp1250", "cp1251", "cp1253", "cp1254", "cp1255", "cp1256"]   # ties: the order wins
+CODEPAGE_LABELS = {"cp1250": t_('tables.central_european_windows_1250'), "cp1251": t_('tables.cyrillic_windows_1251'),
+                   "cp1252": t_('tables.western_windows_1252'), "cp1253": t_('tables.greek_windows_1253'),
+                   "cp1254": t_('tables.turkish_windows_1254'), "cp1255": t_('tables.hebrew_windows_1255'),
+                   "cp1256": t_('tables.arabic_windows_1256')}
+ENC_CERTAIN_WORDS = 40          # enough common words to be sure (as NG)
+ENC_CERTAIN_MARGIN = 1.4        # … and this far ahead of the best reading that gives other text
+ENC_SCRIPT_PURITY = 0.6         # a non-Latin script this pure decides by itself (Greek, Hebrew, Arabic, Cyrillic)
+_ENC_SCRIPTS = [("latin", r"[a-zÀ-ɏ]"), ("cyrillic", r"[Ѐ-ӿ]"), ("greek", r"[Ͱ-Ͽ]"),
+                ("hebrew", r"[֐-׿]"), ("arabic", r"[؀-ۿ]")]
+_NONLATIN_WORDS = {
+    "cyrillic": ("ru-RU", "не что это как ты я он она мы вы они так но да нет все его меня тебя был была"),
+    "greek": ("el-GR", "και το να δεν τι είναι θα με για που αυτό εσύ εγώ ναι όχι"),
+    "hebrew": ("he-IL", "את לא של זה אני מה על הוא אתה כן היא אם"),
+    "arabic": ("ar-AR", "في من على لا ما أن هذا أنا هل إلى هو هي نعم"),
+}
+_NONLATIN_RE = {s: (code, re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, w.split())) + r")(?!\w)"))
+                for s, (code, w) in _NONLATIN_WORDS.items()}
+_MOJIBAKE_RE = re.compile(r"[\u0080-\u009f]|[ÐÞÝðþý]")      # C1 controls; letters typical of a wrong Western reading
+# A symbol right after a letter ('ju¿', 'pó¼no', 'siê' is fine, 'cz³owiek' is not): typical of a wrong code page.
+# Only after a letter, so Spanish '¿Qué' and French '« oui »' are not counted; ’ (apostrophe) is never counted.
+_GLUED_SYMBOL_RE = re.compile(r"(?<=[^\W\d_])[¡-¿†-•…‰‹›™ˆ˜"
+                              r"‚„]")
+
+
+# The accented letters each Latin-script language uses; a reading full of other ones (Spanish with 'ń', 'ż' from a
+# Central European reading, Turkish with 'ý', 'ð', 'þ' from a Western one) is the wrong code page.
+_LATIN_ALPHABET = {
+    "en-US": "", "pt-BR": "áâãàçéêíóôõúü", "es-ES": "áéíñóúü", "fr-FR": "àâæçéèêëîïôœùûüÿ", "de-DE": "äöüß",
+    "it-IT": "àèéìíîòóùú", "nl-NL": "éëïöüè", "sv-SE": "åäöé", "nb-NO": "æøåéò", "da-DK": "æøåé", "fi-FI": "äöå",
+    "pl-PL": "ąćęłńóśźż", "cs-CZ": "áčďéěíňóřšťúůýž", "hu-HU": "áéíóöőúüű", "ro-RO": "ăâîșşțţ",
+    "tr-TR": "çğıöşüîâû", "id-ID": "é",
+    "vi-VN": "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ",
+}
+
+
+def _reading_profile(text: str) -> dict:
+    """How much a decoded text looks like a real language: script purity, common words, typical mis-reading marks."""
+    sample = _TAG_RE.sub(" ", text[:30000]).lower()
+    n_letters = len(re.findall(r"[^\W\d_]", sample))
+    if not n_letters:
+        return {"lang": "", "words": 0, "purity": 0.0, "script": "", "score": 0.0}
+    counts = {name: len(re.findall(rx, sample)) for name, rx in _ENC_SCRIPTS}
+    script, n = max(counts.items(), key=lambda kv: kv[1])
+    purity = n / n_letters
+    if script == "latin":
+        words, lang = max(((len(rx.findall(sample)), code) for code, rx in _LATIN_RE), default=(0, ""))
+    else:
+        lang, rx = _NONLATIN_RE[script]
+        words = len(rx.findall(sample))
+        if script == "cyrillic" and len(re.findall(r"[іїєґ]", sample)) >= 5:
+            lang = "uk-UA"
+    head = sample[:20000]
+    mixed = sum(1 for w in re.findall(r"[^\W\d_]{2,}", head)            # 'siк', 'juї': letters of two scripts
+                if re.search(r"[a-zÀ-ɏ]", w) and re.search(r"[Ͱ-ϿЀ-ӿ֐-ۿ]", w))
+    foreign = 0
+    if script == "latin" and lang in _LATIN_ALPHABET:
+        allowed = set(_LATIN_ALPHABET[lang])
+        foreign = sum(1 for ch in re.findall(r"[À-ɏ]", head) if ch not in allowed)
+    penalty = (0.5 * len(_MOJIBAKE_RE.findall(head)) + 2 * len(_GLUED_SYMBOL_RE.findall(head)) + 2 * mixed
+               + foreign)
+    score = max(0.0, words * purity * purity - penalty)
+    return {"lang": lang, "words": words, "purity": round(purity, 3), "script": script, "score": round(score, 2)}
+
+
+def _hint_lang(hint: str) -> str:
+    """'Film.tr.srt' / 'Film.pt-BR.srt' / a track tag 'tur' → 'tr' (just the two letters)."""
+    if not hint:
+        return ""
+    m = re.search(r"\.([a-zA-Z]{2,3})(?:[-_][A-Za-z]{2,4})?\.[^.\\/]+$", hint)
+    tag = (m.group(1) if m else hint).lower()
+    three = {"tur": "tr", "rus": "ru", "gre": "el", "ell": "el", "heb": "he", "ara": "ar", "pol": "pl", "ces": "cs",
+             "cze": "cs", "hun": "hu", "ron": "ro", "rum": "ro", "ukr": "uk", "por": "pt", "eng": "en", "spa": "es"}
+    return three.get(tag, tag[:2])
+
+
+def read_encoding(raw: bytes, hint: str = "") -> dict:
+    """{"text", "enc", "certain", "candidates"}. UTF marks, UTF-16 and valid UTF-8 are certain and unchanged
+    from v0.10.0. Other bytes: every code page 1250–1256 is scored; certain when one reading clearly wins, when a
+    non-Latin script decides, or when every reading gives the same text. A hint (file-name or track language) may
+    settle a close case, never a reading that scores badly. candidates: the readings, best first."""
     for bom, enc in _BOMS:
         if raw.startswith(bom):
             try:
-                return raw.decode(enc).lstrip("﻿"), enc if enc == "utf-8-sig" else f"{enc}+bom"
+                return {"text": raw.decode(enc).lstrip("﻿"), "enc": enc if enc == "utf-8-sig" else f"{enc}+bom",
+                        "certain": True, "candidates": []}
             except UnicodeDecodeError:
                 break
     enc = _sniff_utf16(raw)
     if enc:
         try:
-            return raw.decode(enc), enc
+            return {"text": raw.decode(enc), "enc": enc, "certain": True, "candidates": []}
         except UnicodeDecodeError:
             pass
-    for enc in _ENCODINGS:
+    try:
+        text = raw.decode("utf-8-sig")         # named "utf-8-sig" even without a mark, exactly as v0.10.0 did
+        if "\x00" not in text:
+            return {"text": text, "enc": "utf-8-sig", "certain": True, "candidates": []}
+    except UnicodeDecodeError:
+        pass
+    cands = []
+    for order, cp in enumerate(CODEPAGES):
         try:
-            text = raw.decode(enc)
-        except (UnicodeDecodeError, LookupError):
+            text = raw.decode(cp)
+        except UnicodeDecodeError:
             continue
-        if "\x00" in text:          # binary or a UTF-16/32 variant we did not recognise: not this encoding
+        if "\x00" in text:                    # binary or a UTF-16/32 variant: not this encoding
             continue
-        return text, enc
-    return raw.decode("latin-1", errors="replace").replace("\x00", ""), "latin-1 (lossy)"
+        prof = _reading_profile(text)
+        cands.append(dict(prof, enc=cp, label=CODEPAGE_LABELS[cp], text=text, order=order))
+    if not cands:
+        return {"text": raw.decode("latin-1", errors="replace").replace("\x00", ""), "enc": "latin-1 (lossy)",
+                "certain": True, "candidates": []}
+    cands.sort(key=lambda c: (-c["score"], c["order"]))
+    best = cands[0]
+    rivals = [c for c in cands[1:] if c["text"] != best["text"]]
+    if not rivals:
+        certain = True
+    elif best["script"] in ("greek", "hebrew", "arabic", "cyrillic") and best["purity"] >= ENC_SCRIPT_PURITY \
+            and best["words"] >= 3:
+        certain = True
+    else:
+        certain = best["words"] >= ENC_CERTAIN_WORDS and best["score"] >= ENC_CERTAIN_MARGIN * max(rivals[0]["score"],
+                                                                                                0.01)
+    hl = _hint_lang(hint)
+    if not certain and hl:
+        pick = next((c for c in cands if c["lang"][:2].lower() == hl and c["score"] >= 0.7 * best["score"]
+                     and c["words"] >= 3), None)
+        if pick is not None:
+            best, certain = pick, True
+            cands.remove(pick)
+            cands.insert(0, pick)
+    return {"text": best["text"], "enc": best["enc"], "certain": certain, "candidates": cands}
+
+
+def encoding_display(enc: str, chosen: bool = False) -> str:
+    """'UTF-8+BOM', 'Windows-1252', 'Windows-1254 (chosen)' for the file chip and the Log (EN1)."""
+    m = re.fullmatch(r"cp(125\d)", enc or "")
+    if m:
+        return f"Windows-{m.group(1)}" + (" (chosen)" if chosen else "")
+    return (enc or "").upper().replace("-SIG", "+BOM")
+
+
+def encoding_choices_differ(cands: list, max_rows: int = 3) -> list:
+    """For the question: the best readings that give different text, each with a line where they differ."""
+    out, seen = [], set()
+    for c in cands:
+        if c["text"] in seen:
+            continue
+        seen.add(c["text"])
+        out.append(c)
+        if len(out) == max_rows:
+            break
+    if len(out) < 2:
+        return out
+    lines = [c["text"].splitlines() for c in out]
+    preview = ""
+    for i, line in enumerate(lines[0]):
+        if any(i >= len(ls) or ls[i] != line for ls in lines[1:]) and re.search(r"[^\W\d_]", line):
+            preview = i
+            break
+    for c, ls in zip(out, lines):
+        c["preview"] = ls[preview].strip() if isinstance(preview, int) and preview < len(ls) else ""
+    return out
 
 
 def _read_text(filepath: str) -> tuple:
@@ -458,10 +788,80 @@ def srt_text(blocks: list) -> str:
     parts = ["﻿"]
     for block in blocks:
         parts.append(f"{block['id']}\r\n{block['timestamp']}\r\n")
-        for line in block["text_lines"]:
+        for line in restore_rtl_lines(block):        # v0.10.1 (RT1): marks read on load go back unchanged
             parts.append(f"{line}\r\n")
         parts.append("\r\n")
     return "".join(parts)
+
+
+# ── v0.10.1 · RT1: right-to-left output ─────────────────────────────
+RTL_LANGS = {"he-IL", "ar-AR"}
+RLE, PDF = "‫", "‬"
+RTL_METHODS = [("smart", t_('tables.smart_recommended')), ("basic", t_('tables.basic_players')), ("off", t_('tables.off'))]
+_LEAD_TAGS_RE = re.compile(r"^((?:\s*(?:<[^<>]+>|\{[^{}]*\}))*)")
+_TRAIL_TAGS_RE = re.compile(r"((?:</[^<>]+>\s*)*)$")
+_END_PUNCT_RE = re.compile(r"([.!?,…:;]+)$")
+
+
+def _split_tags(line: str) -> tuple:
+    """(leading tags, text, trailing closing tags): the marks go around the text only, never inside a tag."""
+    lead = _LEAD_TAGS_RE.match(line).group(1)
+    rest = line[len(lead):]
+    trail = _TRAIL_TAGS_RE.search(rest).group(1)
+    core = rest[:len(rest) - len(trail)] if trail else rest
+    return lead, core, trail
+
+
+def rtl_line(line: str, method: str) -> str:
+    """smart: RLE … PDF around the text (tags outside); basic: punctuation at the end moved to the start; off."""
+    if method not in ("smart", "basic") or not line.strip():
+        return line
+    lead, core, trail = _split_tags(line)
+    if method == "smart":
+        if core.startswith(RLE) and core.endswith(PDF):
+            return line
+        return lead + RLE + core + PDF + trail
+    stripped = core.rstrip()
+    m = _END_PUNCT_RE.search(stripped)
+    if m:
+        core = m.group(1) + stripped[:m.start()]
+    return lead + core + trail
+
+
+def apply_rtl(blocks: list, method: str) -> list:
+    """The saved translation only (the table, checks and sync keep the plain text)."""
+    if method not in ("smart", "basic"):
+        return blocks
+    return [{**b, "text_lines": [rtl_line(l, method) for l in b["text_lines"]]} for b in blocks]
+
+
+def _strip_rtl_line(line: str) -> tuple:
+    lead, core, trail = _split_tags(line)
+    if len(core) >= 2 and core.startswith(RLE) and core.endswith(PDF):
+        return lead + core[1:-1] + trail, True
+    return line, False
+
+
+def strip_rtl_marks(blocks: list) -> list:
+    """On load: only an exact RLE … PDF pair around a whole line is removed (other marks stay); the block remembers
+    which lines had it, so a sync or repair Save writes them back unchanged."""
+    for b in blocks:
+        marked = []
+        for i, line in enumerate(b.get("text_lines") or []):
+            plain, had = _strip_rtl_line(line)
+            if had:
+                b["text_lines"][i] = plain
+                marked.append(i)
+        if marked:
+            b["_rtl_lines"] = marked
+    return blocks
+
+
+def restore_rtl_lines(block: dict) -> list:
+    marked = block.get("_rtl_lines")
+    if not marked:
+        return block["text_lines"]
+    return [rtl_line(l, "smart") if i in marked else l for i, l in enumerate(block["text_lines"])]
 
 
 def write_srt(blocks: list, filepath: str, encoding: str = "utf-8-sig"):
@@ -509,12 +909,12 @@ TEXT_FORMATS = {   # extension → (pysubs2 format id, label)
     ".txt":  (None, "TXT (MPL2/TMP)"),
 }
 PICTURE_EXTS = {".sup": "PGS (Blu-ray)", ".idx": "VobSub (DVD)"}
-OPEN_FILETYPES = [("Subtitles", " ".join(f"*{e}" for e in TEXT_FORMATS)), ("SRT", "*.srt"),
-                  ("ASS / SSA", "*.ass *.ssa"), ("WebVTT", "*.vtt"), ("All files", "*.*")]
+OPEN_FILETYPES = [(t_('tables.subtitles'), " ".join(f"*{e}" for e in TEXT_FORMATS)), ("SRT", "*.srt"),
+                  (t_('tables.ass_ssa'), "*.ass *.ssa"), (t_('tables.webvtt'), "*.vtt"), (t_('tables.all_files'), "*.*")]
 OPEN_VIDEO_EXTS = (".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi")         # v0.10.0 (S5, decision 25)
-OPEN_ANY_FILETYPES = [("Subtitles and videos", " ".join(f"*{e}" for e in list(TEXT_FORMATS) + list(OPEN_VIDEO_EXTS))),
-                      ("Subtitles", " ".join(f"*{e}" for e in TEXT_FORMATS)),
-                      ("Videos (subtitles inside)", " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)), ("All files", "*.*")]
+OPEN_ANY_FILETYPES = [(t_('tables.subtitles_and_videos'), " ".join(f"*{e}" for e in list(TEXT_FORMATS) + list(OPEN_VIDEO_EXTS))),
+                      (t_('tables.subtitles'), " ".join(f"*{e}" for e in TEXT_FORMATS)),
+                      (t_('tables.videos_subtitles_inside'), " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)), (t_('tables.all_files'), "*.*")]
 DEFAULT_FPS = 23.976
 _ASS_DRAWING_RE = re.compile(r"\{[^}]*\\p[1-9]")
 
@@ -536,9 +936,9 @@ def picture_subtitle_reason(path: str, raw: bytes = b""):
     """Text for a picture-based subtitle (needs OCR), None for a text subtitle."""
     ext = Path(path).suffix.lower()
     if ext in PICTURE_EXTS:
-        return f"{PICTURE_EXTS[ext]} is a picture subtitle"
+        return t_('picture_subtitle_reason.p0_is_a_picture_subtitle', p0=PICTURE_EXTS[ext])
     if ext == ".sub" and (raw[:4] == b"\x00\x00\x01\xba" or Path(path).with_suffix(".idx").exists()):
-        return "VobSub (DVD) .sub/.idx is a picture subtitle"
+        return t_('picture_subtitle_reason.vobsub_dvd_sub_idx_is_a')
     return None
 
 
@@ -552,6 +952,9 @@ class SubDoc:
         self.removed_events = set()      # ASS/VTT event indexes removed by the repair (ad lines)
         self.time_maps = []              # v0.10.0 (S1): sync maps applied in the app, oldest first
         self.sync_dropped = set()        # ASS/VTT event indexes dropped by a sync (ended before 0:00)
+        self.enc_certain = True          # v0.10.1 (EN1): False when the code page could not be told for sure
+        self.enc_candidates = []
+        self.raw_sha = ""
 
     def retime(self, ms: int) -> int:
         """An original event time after every applied sync (for ASS comments and drawings, which are not blocks)."""
@@ -579,7 +982,7 @@ def _blocks_from_ssa(ssa) -> list:
     return blocks
 
 
-def load_subtitle(path: str, fps: float = None) -> SubDoc:
+def load_subtitle(path: str, fps: float = None, encoding: str = None) -> SubDoc:
     """Read any supported text subtitle. Raises SubtitleError (or NeedsFrameRate) with a clear message."""
     path = str(path).strip()
     ext = Path(path).suffix.lower()
@@ -587,30 +990,42 @@ def load_subtitle(path: str, fps: float = None) -> SubDoc:
         raw = f.read()
     reason = picture_subtitle_reason(path, raw)
     if reason:
-        raise SubtitleError(f"{reason}: it needs text recognition (OCR), which is not supported. "
-                            "Use a text subtitle (SRT, ASS, VTT…) of the same film.")
+        raise SubtitleError(t_('load_subtitle.reason_it_needs_text_recognition_ocr', reason=reason))
     if ext not in TEXT_FORMATS:
-        raise SubtitleError(f"'{ext or 'no extension'}' is not a subtitle format the app reads. "
-                            f"Supported: {', '.join(TEXT_FORMATS)}.")
-    text, enc = decode_subtitle_bytes(raw)
+        raise SubtitleError(t_('load_subtitle.p0_is_not_a_subtitle_format', p0=ext or t_('load_subtitle.no_extension'),p1=', '.join(TEXT_FORMATS)))
+    if encoding:                                   # v0.10.1 (EN1): the user's choice for an uncertain file
+        text, enc, info = raw.decode(encoding), encoding, {"certain": True, "candidates": []}
+    else:
+        info = read_encoding(raw, hint=path)
+        text, enc = info["text"], info["enc"]
     fmt, label = TEXT_FORMATS[ext]
     if fmt == "srt":
         blocks, problems = parse_srt_text_ex(text)
-        return SubDoc(path, "srt", "SRT", enc, blocks, problems=problems)
+        strip_rtl_marks(blocks)                    # v0.10.1 (RT1)
+        doc = SubDoc(path, "srt", "SRT", enc, blocks, problems=problems)
+        doc.enc_certain, doc.enc_candidates, doc.raw_sha = info["certain"], info["candidates"], _sha(raw)
+        return doc
     pysubs2 = _pysubs2()
     declared = fmt == "microdvd" and re.match(r"\s*\{1\}\{1\}\s*[\d.]+", text)
     if fmt == "microdvd" and fps is None and not declared:
-        raise NeedsFrameRate("This MicroDVD file has no frame-rate line; choose the video's frame rate.")
+        raise NeedsFrameRate(t_('load_subtitle.this_microdvd_file_has_no_frame'))
     try:
         # A declared frame rate ({1}{1}23.976) is read by pysubs2 itself; passing one would turn that line into text
         ssa = pysubs2.SSAFile.from_string(text, format_=fmt, fps=None if declared else fps)
     except Exception as e:
-        raise SubtitleError(f"Could not read the {label} file: {e}") from e
+        raise SubtitleError(t_('load_subtitle.could_not_read_the_label_file', label=label, e=e)) from e
     if fmt == "microdvd":
         fps = getattr(ssa, "fps", None) or fps
     fmt = fmt or ssa.format or "srt"
     label = {"mpl2": "MPL2", "tmp": "TMP"}.get(fmt, label)
-    return SubDoc(path, fmt, label, enc, _blocks_from_ssa(ssa), ssa=ssa, fps=fps)
+    doc = SubDoc(path, fmt, label, enc, strip_rtl_marks(_blocks_from_ssa(ssa)), ssa=ssa, fps=fps)
+    doc.enc_certain, doc.enc_candidates, doc.raw_sha = info["certain"], info["candidates"], _sha(raw)
+    return doc
+
+
+def _sha(raw: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(raw).hexdigest()
 
 
 def output_extension(doc: SubDoc, output_format: str) -> str:
@@ -630,7 +1045,7 @@ def render_subtitle(doc: SubDoc, blocks: list, output_format: str = "same") -> s
     for i, ev in enumerate(ssa.events):
         b = by_ev.get(i)
         if b is not None:
-            ev.text = "\\N".join(b["text_lines"])
+            ev.text = "\\N".join(restore_rtl_lines(b))      # v0.10.1 (RT1)
             if b.get("_repaired") or b.get("_synced") or doc.time_maps:
                 ev.start, ev.end = timestamp_ms(b["timestamp"])
         elif doc.time_maps:              # v0.10.0 (S1): comments, drawings and signs move with the sync
@@ -659,6 +1074,227 @@ def _copy_ssa(ssa):
     return copy.deepcopy(ssa)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# CONVERT / EXTRACT  (v0.10.1 · CV1)  —  pysubs2 writes, the app's readers + FFmpeg read more
+# ═══════════════════════════════════════════════════════════════════════
+
+WRITE_FORMATS = [   # pysubs2 id, label, extension (checked 2026-11-26: pysubs2 1.9 writes all of these)
+    ("srt", "SRT (SubRip)", ".srt"), ("ass", "ASS (Advanced SubStation)", ".ass"), ("ssa", "SSA", ".ssa"),
+    ("vtt", "WebVTT", ".vtt"), ("microdvd", "MicroDVD", ".sub"), ("mpl2", "MPL2", ".txt"), ("tmp", "TMP", ".txt"),
+    ("ttml", "TTML", ".ttml"), ("json", "JSON (pysubs2)", ".json"),
+]
+CONVERT_EXTRA_EXTS = {".json": ("json", "JSON"), ".dfxp": ("ttml", "TTML (DFXP)"), ".xml": ("ttml", "TTML (XML)"),
+                      ".sbv": ("sbv", "SBV (YouTube)")}
+FFMPEG_READ_EXTS = {".lrc": "LRC", ".rt": "RealText", ".jss": "JACOsub", ".pjs": "PJS", ".aqt": "AQTitle",
+                    ".scc": "SCC", ".stl": "Spruce STL", ".ssf": "SubViewer"}
+_SIMPLE_TAGS = {"i", "i0", "i1", "b", "b0", "b1", "u", "u0", "u1", "s", "s0", "s1"}
+_SIGN_RE = re.compile(r"\\(pos|move)\(")
+_SBV_TIME_RE = re.compile(r"^\s*(\d+):(\d\d):(\d\d)\.(\d{1,3})\s*,\s*(\d+):(\d\d):(\d\d)\.(\d{1,3})\s*$")
+
+
+def convert_input_exts() -> list:
+    return list(TEXT_FORMATS) + list(CONVERT_EXTRA_EXTS) + list(FFMPEG_READ_EXTS)
+
+
+def parse_sbv(text: str) -> list:
+    """YouTube SBV: '0:00:01.000,0:00:03.500' then the text lines, blocks split by blank lines."""
+    blocks = []
+    for chunk in re.split(r"\n\s*\n", text.replace("\r\n", "\n").strip()):
+        lines = chunk.split("\n")
+        m = _SBV_TIME_RE.match(lines[0]) if lines else None
+        if not m:
+            continue
+        g = [int(x) for x in m.groups()]
+        s = ((g[0] * 60 + g[1]) * 60 + g[2]) * 1000 + int(str(m.group(4)).ljust(3, "0"))
+        e = ((g[4] * 60 + g[5]) * 60 + g[6]) * 1000 + int(str(m.group(8)).ljust(3, "0"))
+        blocks.append({"id": str(len(blocks) + 1), "timestamp": make_timestamp(s, e),
+                       "text_lines": [l.strip() for l in lines[1:]] or [""]})
+    return blocks
+
+
+def sub_flavour(raw: bytes) -> str:
+    """A .sub file is MicroDVD, SubViewer, MPSub or VobSub (pictures)."""
+    if raw[:4] == b"\x00\x00\x01\xba":
+        return "vobsub"
+    head = raw[:4000].decode("latin-1", "replace")
+    if re.search(r"^\s*\{\d+\}\{\d*\}", head, re.M):
+        return "microdvd"
+    if "[INFORMATION]" in head.upper() or re.search(r"^\d\d:\d\d:\d\d\.\d\d,\d\d:\d\d:\d\d\.\d\d", head, re.M):
+        return "subviewer"
+    if re.search(r"^\s*FORMAT\s*=", head, re.M | re.I):
+        return "mpsub"
+    return "microdvd"
+
+
+def ffmpeg_to_srt(ff: dict, path: str, out_dir: Path, timeout: float = 60) -> str:
+    """Turn a subtitle FFmpeg reads (LRC, SubViewer, SCC…) into an SRT in out_dir; MediaError when it cannot."""
+    out = Path(out_dir) / (Path(path).stem + ".ffmpeg.srt")
+    cmd = [ff["ffmpeg"], "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-f", "srt", str(out)]
+    rc, _o, err = srt_media.run(cmd, timeout=timeout)
+    if rc != 0 or not out.exists() or out.stat().st_size == 0:
+        raise SubtitleError(t_('ffmpeg_to_srt.ffmpeg_could_not_read_p0_p1', p0=Path(path).name, p1=(err or '').strip()[:200] or f'exit code {rc}'))
+    return str(out)
+
+
+def load_for_convert(path: str, ff: dict = None, tmp_dir: Path = None, fps: float = None) -> SubDoc:
+    """Every input Convert accepts: the app's formats, plus JSON, DFXP/XML (TTML), SBV, and through FFmpeg LRC,
+    SubViewer, SCC, Spruce STL, RealText, JACOsub, PJS, AQTitle (and .sub files that are SubViewer or MPSub).
+    A file without a single subtitle block is an error (the X1 rule: no misleading empty output)."""
+    doc = _load_for_convert(path, ff, tmp_dir, fps)
+    if not doc.blocks:
+        raise SubtitleError(t_('load_for_convert.no_subtitle_blocks_found_in_p0', p0=Path(path).name))
+    return doc
+
+
+def _load_for_convert(path: str, ff: dict = None, tmp_dir: Path = None, fps: float = None) -> SubDoc:
+    p = Path(path)
+    ext = p.suffix.lower()
+    raw = p.read_bytes()
+    via_ffmpeg = ext in FFMPEG_READ_EXTS
+    if ext == ".sub":
+        flav = sub_flavour(raw)
+        if flav == "vobsub":
+            raise SubtitleError(picture_subtitle_reason(str(p), raw) or t_('load_for_convert.vobsub_is_a_picture_subtitle'))
+        via_ffmpeg = flav in ("subviewer", "mpsub")
+    if ext == ".stl" and b"\x00" in raw[:1024]:
+        raise SubtitleError(t_('load_for_convert.ebu_stl_binary_broadcast_format_is'))
+    if via_ffmpeg:
+        if not ff:
+            raise SubtitleError(t_('load_for_convert.p0_is_read_through_ffmpeg_which', p0=FFMPEG_READ_EXTS.get(ext, t_('load_for_convert.this_format'))))
+        tmp = Path(tmp_dir or tempfile.mkdtemp(prefix="srtstudio_conv_"))
+        tmp.mkdir(parents=True, exist_ok=True)
+        doc = load_subtitle(ffmpeg_to_srt(ff, str(p), tmp))
+        doc.label = t_('load_for_convert.p0_via_ffmpeg', p0=FFMPEG_READ_EXTS.get(ext, 'SubViewer / MPSub'))
+        doc.path = str(p)
+        return doc
+    if ext in CONVERT_EXTRA_EXTS:
+        fmt, label = CONVERT_EXTRA_EXTS[ext]
+        text, enc = decode_subtitle_bytes(raw)
+        if fmt == "sbv":
+            blocks = parse_sbv(text)
+            if not blocks:
+                raise SubtitleError(t_('load_for_convert.no_sbv_blocks_found'))
+            doc = SubDoc(str(p), "srt", label, enc, blocks)
+            return doc
+        try:
+            ssa = _pysubs2().SSAFile.from_string(text, format_=fmt)
+        except Exception as e:
+            raise SubtitleError(t_('load_subtitle.could_not_read_the_label_file', label=label, e=e)) from e
+        return SubDoc(str(p), fmt, label, enc, _blocks_from_ssa(ssa), ssa=ssa)
+    return load_subtitle(str(p), fps=fps)
+
+
+def _lost_tags(text: str) -> list:
+    """Override tags SRT-like formats cannot hold ({\\pos…}, {\\c…}, {\\fad…}, {\\k…}, {\\an8}…)."""
+    out = []
+    for block in re.findall(r"\{([^}]*)\}", text or ""):
+        for tag in [t for t in block.split("\\") if t.strip()]:
+            name = re.match(r"[a-zA-Z]+\d?", tag.strip())
+            if name and name.group(0) not in _SIMPLE_TAGS:
+                out.append("\\" + tag.strip())
+    return out
+
+
+def _keep_simple_tags(text: str) -> str:
+    """Keep only {\\i1}, {\\b1}, {\\u1}, {\\s1} (and their 0 forms) in the override blocks; drop the rest."""
+    def fix(m):
+        kept = []
+        for t in m.group(1).split("\\"):
+            t = t.strip()
+            name = re.match(r"[a-zA-Z]+\d?", t)
+            if t and name and name.group(0) in _SIMPLE_TAGS:
+                kept.append("\\" + t)
+        return "{" + "".join(kept) + "}" if kept else ""
+    return re.sub(r"\{([^}]*)\}", fix, text or "")
+
+
+def convert_doc(doc: SubDoc, fmt: str, keep_basic: bool = True, leave_out_signs: bool = True,
+                fps: float = None, blocks: list = None) -> tuple:
+    """(text, changes) for doc in format fmt. changes: [(n, before, after, why)] for every line where something is
+    dropped or changed, so nothing is lost silently (CV1). The doc itself is never changed. blocks: the blocks as they
+    are now in the app (after a sync or a repair); the doc's own blocks when not given."""
+    pysubs2 = _pysubs2()
+    blocks = doc.blocks if blocks is None else blocks
+    src_text = render_subtitle(doc, blocks, "same") if doc.ssa is not None else srt_text(blocks)
+    if doc.ssa is not None:
+        src_fps = doc.fps if doc.fmt == "microdvd" else None
+        if doc.fmt == "microdvd":
+            src_text = re.sub(r"\A\{1\}\{1\}[^\n]*\n", "", src_text)     # the frame-rate line, read via fps
+        ssa = pysubs2.SSAFile.from_string(src_text, format_=doc.fmt, fps=src_fps or DEFAULT_FPS)
+    else:
+        ssa = pysubs2.SSAFile.from_string(src_text, format_="srt")
+    rich = fmt in ("ass", "ssa", "json")
+    changes, drop, n = [], [], 0
+    for i, ev in enumerate(ssa.events):
+        if ev.is_comment:
+            if not rich:
+                drop.append(i)
+            continue
+        before = ev.text
+        drawing = bool(_ASS_DRAWING_RE.search(before or ""))
+        if not drawing:
+            n += 1          # numbered like the app's blocks (drawings are not blocks): the preview rows line up
+        if rich:
+            continue
+        if drawing:
+            changes.append((0, "(drawing)", "", t_('convert_doc.left_out_drawing')))
+            drop.append(i)
+            continue
+        if leave_out_signs and _SIGN_RE.search(before):
+            changes.append((n, ev.plaintext, "", t_('convert_doc.left_out_sign')))
+            drop.append(i)
+            continue
+        lost = _lost_tags(before)
+        if not keep_basic and (re.search(r"<[^>]+>", before) or re.search(r"\{[^}]*\}", before)):
+            ev.text = ev.plaintext.replace("\n", "\\N")
+            changes.append((n, before, ev.plaintext, t_('convert_doc.italic_bold_underline_removed_option')))
+        elif lost:
+            ev.text = _keep_simple_tags(before)
+            changes.append((n, before, ev.plaintext, "dropped: " + " ".join(sorted(set(lost)))))
+    for i in reversed(drop):
+        del ssa.events[i]
+    kwargs = {}
+    if fmt == "microdvd":
+        kwargs["fps"] = fps or doc.fps or DEFAULT_FPS
+    out = ssa.to_string(fmt, **kwargs)
+    if fmt == "microdvd":
+        out = re.sub(r"\A\{0\}\{0\}", "{1}{1}", out)
+    return out, changes
+
+
+def converted_path(src: str, ext: str, out_dir: str = None) -> str:
+    """Next to the source, same name, new extension; never the source itself (then '.converted' is added)."""
+    p = Path(src)
+    out = Path(out_dir or p.parent) / (p.stem + ext)
+    if same_file(str(out), str(p)):
+        out = out.with_name(p.stem + ".converted" + ext)
+    return str(out)
+
+
+def write_converted(text: str, out: str, fmt: str, choice: str, source_encoding: str) -> str:
+    """Write a converted subtitle; returns a note when the encoding had to fall back (as for translations)."""
+    enc, note = output_encoding_for(choice, source_encoding, text, fmt == "srt")
+    if fmt != "srt" and enc == "utf-8-sig":
+        enc = "utf-8"                     # a BOM only for SRT, as for synced copies
+    write_subtitle_text(text, out, enc)
+    return note
+
+
+def extract_name(video: str, track: dict, ext: str, taken: set) -> str:
+    """'<video>.<lang>[.forced|.sdh].<ext>' next to the video; a second track of the same name gets '.2'."""
+    v = Path(video)
+    tag = track_lang2(track) or f"track{track['n']}"
+    if track.get("forced"):
+        tag += ".forced"
+    elif track.get("sdh"):
+        tag += ".sdh"
+    name, k = f"{v.stem}.{tag}{ext}", 2
+    while name.lower() in taken:
+        name, k = f"{v.stem}.{tag}.{k}{ext}", k + 1
+    taken.add(name.lower())
+    return str(v.with_name(name))
+
+
 def output_encoding_for(choice: str, source_encoding: str, text: str, is_srt: bool) -> tuple:
     """(python encoding, note). choice: 'utf-8-sig' | 'utf-8' | 'same'. Falls back to UTF-8 with BOM when the
     source encoding cannot hold the translated text."""
@@ -675,8 +1311,7 @@ def output_encoding_for(choice: str, source_encoding: str, text: str, is_srt: bo
                 text.encode(src)
                 return src, ""
             except (UnicodeEncodeError, LookupError):
-                return "utf-8-sig", (f"The translation has characters that {source_encoding} cannot hold; "
-                                     "written as UTF-8 with BOM instead.")
+                return "utf-8-sig", (t_('output_encoding_for.the_translation_has_characters_that_source', source_encoding=source_encoding))
     return "utf-8-sig", ""
 
 
@@ -692,7 +1327,7 @@ def backup_path_for(path) -> Path:
         bak = src.with_name(src.name + (".bak" if k == 1 else f".bak{k}"))
         if not bak.exists():
             return bak
-    raise OSError(f"too many backups of {src.name}")
+    raise OSError(t_('backup_path_for.too_many_backups_of_p0', p0=src.name))
 
 
 def write_backup(path) -> Path:
@@ -738,19 +1373,19 @@ def sync_status_text(doc) -> str:
 
 
 SYNC_METHODS = [   # (group, key, label, note, ready) — decision 24: Automatic first, Fine-tune last
-    ("AUTOMATIC", "auto_sub",   "To another subtitle", "any lang.",    True),
-    ("AUTOMATIC", "auto_video", "To the video",        "audio",        True),
-    ("AUTOMATIC", "auto_track", "Track in a video",    "MKV / MP4",    True),
-    ("CHECK",     "check",      "Check sync",          "status only",  True),
-    ("CHECK",     "folder",     "Check a folder…",     "report",       True),
-    ("FINE-TUNE", "shift",      "Shift",               "offset",       True),
-    ("FINE-TUNE", "scale",      "Frame rate",          "speed",        True),
-    ("FINE-TUNE", "two_point",  "Two points",          "offset + speed", True),
+    (t_('tables.automatic'), "auto_sub",   t_('tables.to_another_subtitle'), t_('tables.any_lang'),    True),
+    (t_('tables.automatic'), "auto_video", t_('tables.to_the_video'),        t_('tables.track_audio'), True),     # v0.10.1 (SY1)
+    (t_('tables.automatic'), "auto_track", t_('sync_verdict.track_in_a_video'),    t_('tables.mkv_mp4'),    True),
+    (t_('tables.check'),     "check",      t_('overview.check_sync'),          t_('tables.status_only'),  True),
+    (t_('tables.check'),     "folder",     t_('tables.check_a_folder'),     "report",       True),
+    (t_('tables.fine_tune'), "shift",      t_('tables.shift'),               "offset",       True),
+    (t_('tables.fine_tune'), "scale",      t_('convert_tab.frame_rate'),          "speed",        True),
+    (t_('tables.fine_tune'), "two_point",  t_('tables.two_points'),          t_('tables.offset_speed'), True),
 ]
-SYNC_METHOD_NAMES = {"shift": "Shift", "scale": "Frame rate", "two_point": "Two points",
-                     "piecewise": "Piecewise", "auto_sub": "To another subtitle", "auto_video": "To the video"}
-SYNC_FACTS = [("offset", "Offset"), ("speed", "Speed"), ("cuts", "Cuts"), ("match", "Match → after"),
-              ("unmatched", "Unmatched")]
+SYNC_METHOD_NAMES = {"shift": t_('tables.shift'), "scale": t_('convert_tab.frame_rate'), "two_point": t_('tables.two_points'),
+                     "piecewise": t_('tables.piecewise'), "auto_sub": t_('tables.to_another_subtitle'), "auto_video": t_('tables.to_the_video')}
+SYNC_FACTS = [("offset", t_('shift_panel.offset')), ("speed", t_('tables.speed')), ("cuts", t_('tables.cuts')), ("match", t_('tables.match_after')),
+              ("unmatched", t_('tables.unmatched'))]
 TIMELINE_SPAN_MS = 120_000
 
 
@@ -784,10 +1419,10 @@ def video_candidates(path) -> list:
 
 
 def audio_track_label(stream: dict, k: int) -> str:
-    lang = language_name(stream.get("language") or "") or (stream.get("language") or "no language tag")
+    lang = language_name_ui(stream.get("language") or "") or (stream.get("language") or t_('track_display.no_language_tag'))
     ch = f", {stream['channels']} ch" if stream.get("channels") else ""
     title = f" — {stream['title']}" if stream.get("title") else ""
-    return f"Track {k + 1}: {lang} ({stream.get('codec') or '?'}{ch}){title}"
+    return t_('audio_track_label.track_p0_lang_p1_ch_title', p0=k + 1, lang=lang, p1=stream.get('codec') or '?', ch=ch, title=title)
 
 
 _LANG3 = {"eng": "en", "por": "pt", "spa": "es", "fre": "fr", "fra": "fr", "ger": "de", "deu": "de", "ita": "it",
@@ -836,6 +1471,40 @@ def language_name(code: str) -> str:
     return _LANG_EXTRA.get(c.split("-")[0], "")
 
 
+def lang_ui(code: str) -> str:
+    """UI1: a translation language's name in the interface language — for the screen only. The prompts, the sync
+    report's language for the model and everything sent out keep the English _LANG_LABEL / language_name()."""
+    key = f"lang.{code}"
+    return t_(key) if key in srt_i18n.EN else _LANG_LABEL.get(code, code)
+
+
+UI_LANGUAGE_SETTINGS = ("auto", "en", "pt-BR", "es")     # v0.10.1 (UI1): config 'ui_language'
+
+
+def ui_language_choices() -> list:
+    """(setting, label) for Settings → General → Interface language. Each language is named in its own language."""
+    win = srt_i18n.resolve_language(None)
+    return [("auto", t_('settings.same_as_windows_name', name=srt_i18n.LANG_NAMES[win]))] + \
+        [(code, srt_i18n.LANG_NAMES[code]) for code in ("en", "pt-BR", "es")]
+
+
+def _sort_key(text: str) -> str:
+    """Alphabetical order that ignores accents and case ('Árabe' sorts with 'A')."""
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c)).casefold()
+
+
+def language_name_ui(code: str) -> str:
+    """language_name() in the interface language (track lists, the left side, the Log)."""
+    c = (code or "").lower()
+    c = _LANG3.get(c, c)
+    for full in _LANG_LABEL:
+        if full.lower() == c or full.split("-")[0].lower() == c:
+            return lang_ui(full).split(" — ")[0].split(" (")[0]
+    base = c.split("-")[0]
+    return t_(f"lang.{base}") if f"lang.{base}" in srt_i18n.EN else _LANG_EXTRA.get(base, "")
+
+
 def track_lang2(track: dict) -> str:
     code = track.get("language") or ""
     return _LANG3.get(code, code[:2] if len(code) == 2 else "")
@@ -856,8 +1525,17 @@ def best_track(tracks: list, lang_code: str) -> int:
 
 
 def track_display(video: str, track: dict) -> str:
-    lang = language_name(track.get("language", "")) or track.get("language") or "no language tag"
-    return f"{Path(video).name} · track {track['n']} ({lang})"
+    lang = language_name_ui(track.get("language", "")) or track.get("language") or t_('track_display.no_language_tag')
+    return t_('track_display.p0_track_p1_lang', p0=Path(video).name, p1=track['n'], lang=lang)
+
+
+def pick_sync_track(tracks: list):
+    """v0.10.1 (SY1): the video's text track to sync to: never a forced track (few lines, foreign dialogue only),
+    then the one with the most lines (the default track wins a tie). None when there is no usable text track."""
+    usable = [t for t in tracks if t.get("text") and t.get("file") and not t.get("forced") and t.get("lines", 0) > 0]
+    if not usable:
+        return None
+    return max(usable, key=lambda t: (t.get("lines", 0), bool(t.get("default")), -t.get("n", 0)))
 
 
 def track_virtual_path(video: str, track: dict) -> str:
@@ -869,20 +1547,20 @@ def track_virtual_path(video: str, track: dict) -> str:
 
 def sync_check_chip(res, ref_name: str) -> tuple:
     """(chip text, chip kind) for the SOURCE card: '⚠ −1.0 s vs Movie.pt.srt' (how far off it is now)."""
-    short = middle_ellipsis(ref_name, 26)
+    short = middle_ellipsis(ref_name, 26 if srt_i18n.language() == "en" else 18)   # UI1: longer link texts
     s = res.status
     if s == "in_sync":
-        return f"✓ in sync with {short}", "ok"
+        return t_('sync_check_chip.in_sync_with_short', short=short), "ok"
     if s == "cannot_tell":
-        return f"? cannot tell vs {short}", ""
+        return t_('sync_check_chip.cannot_tell_vs_short', short=short), ""
     if s == "cut":
-        return f"⛔ different cut vs {short}", "bad"
+        return t_('sync_check_chip.different_cut_vs_short', short=short), "bad"
     if s == "uneven":
-        return f"⚠ uneven vs {short}", "warn"
+        return t_('sync_check_chip.uneven_vs_short', short=short), "warn"
     if s in ("drift", "offset_drift"):
         return f"⚠ {srt_sync.describe_ratio(res.ratio)} vs {short}", "warn"
     off = -res.offset_ms / 1000
-    return f"⚠ {'+' if off > 0 else '−'}{abs(off):.1f} s vs {short}", "warn"
+    return t_('sync_check_chip.p0_p1_1f_s_vs_short', p0='+' if off > 0 else '−', p1=abs(off), short=short), "warn"
 
 
 def folder_check_rows(reference_blocks, paths, progress=None, cancel=None) -> list:
@@ -896,7 +1574,8 @@ def folder_check_rows(reference_blocks, paths, progress=None, cancel=None) -> li
         try:
             doc = load_subtitle(path)
             res = srt_sync.match_blocks(reference_blocks, doc.blocks, cancel=cancel)
-            rows.append({"file": path, "status": res.status, "text": res.status_text(), "res": res, "error": ""})
+            note = "" if doc.enc_certain else t_('folder_check_rows.encoding_uncertain')       # v0.10.1 (EN1): never asks here
+            rows.append({"file": path, "status": res.status, "text": res.status_text() + note, "res": res, "error": ""})
         except srt_sync.Cancelled:
             raise
         except Exception as e:      # one unreadable file must not stop the folder
@@ -905,19 +1584,19 @@ def folder_check_rows(reference_blocks, paths, progress=None, cancel=None) -> li
 
 
 def folder_report_text(reference: str, rows: list) -> str:
-    L = ["SRT Studio — sync check of a folder", "=" * 40, f"Reference: {reference}",
-         f"Date:      {datetime.now().strftime('%Y-%m-%d %H:%M')}   ({APP_TITLE})", "",
-         "| File | Status | Offset | Speed | Parts | Confidence | Overlap before → after |",
+    L = [t_('folder_report_text.srt_studio_sync_check_of_a'), "=" * 40, t_('folder_report_text.reference_reference', reference=reference),
+         t_('folder_report_text.date_p0_app_title', p0=datetime.now().strftime('%Y-%m-%d %H:%M'), APP_TITLE=APP_TITLE), "",
+         t_('folder_report_text.file_status_offset_speed_parts_confidence'),
          "|---|---|---|---|---|---|---|"]
     for r in rows:
         res = r["res"]
         if res is None:
-            L.append(f"| {Path(r['file']).name} | cannot read: {r['text']} | | | | | |")
+            L.append(t_('folder_report_text.p0_cannot_read_p1', p0=Path(r['file']).name, p1=r['text']))
             continue
         L.append(f"| {Path(r['file']).name} | {res.status_text()} | {srt_sync.fmt_offset(res.offset_ms)} | "
                  f"{srt_sync.describe_ratio(res.ratio)} | {len(res.segments)} | {res.confidence:.2f} | "
                  f"{res.overlap_before:.2f} → {res.overlap_after:.2f} |")
-    L += ["", "Offset = the shift that fixes the file (+ = later). Nothing was changed."]
+    L += ["", t_('folder_report_text.offset_the_shift_that_fixes_the')]
     return "\n".join(L) + "\n"
 
 
@@ -927,16 +1606,39 @@ def folder_report_text(reference: str, rows: list) -> str:
 
 _STRICT_TS_RE = re.compile(r"^\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}$")
 PROBLEM_LABELS = {
-    "orphan_text":      "Text without a timing line",
-    "bad_timestamp":    "Timing line cannot be read",
-    "end_before_start": "Ends before it starts",
-    "zero_duration":    "Zero duration",
-    "overlap":          "Overlaps the next block",
-    "out_of_order":     "Out of time order",
-    "bad_number":       "Block number missing, repeated or out of sequence",
-    "odd_format":       "Timing written in a non-standard way",
-    "ad_line":          "Advertising or credit line",
+    "orphan_text":      t_('tables.text_without_a_timing_line'),
+    "bad_timestamp":    t_('tables.timing_line_cannot_be_read'),
+    "end_before_start": t_('tables.ends_before_it_starts'),
+    "zero_duration":    t_('tables.zero_duration'),
+    "overlap":          t_('tables.overlaps_the_next_block'),
+    "out_of_order":     t_('tables.out_of_time_order'),
+    "bad_number":       t_('tables.block_number_missing_repeated_or_out'),
+    "odd_format":       t_('tables.timing_written_in_a_non_standard'),
+    "ad_line":          t_('tables.advertising_or_credit_line'),
 }
+PROBLEM_SHORT = {   # v0.10.1 (LY1): singular, plural — for counts such as "2 ad lines, 1 overlap"
+    "orphan_text": (t_('tables.text_without_timing'), t_('tables.texts_without_timing')),
+    "bad_timestamp": (t_('tables.unreadable_timing'), t_('tables.unreadable_timings')),
+    "end_before_start": (t_('tables.end_before_start'), t_('tables.ends_before_start')),
+    "zero_duration": (t_('tables.zero_duration_2'), t_('tables.zero_durations')),
+    "overlap": ("overlap", "overlaps"),
+    "out_of_order": (t_('tables.block_out_of_order'), t_('tables.blocks_out_of_order')),
+    "bad_number": (t_('tables.numbering_problem'), t_('tables.numbering_problems')),
+    "odd_format": (t_('tables.odd_timing_format'), t_('tables.odd_timing_formats')),
+    "ad_line": (t_('tables.ad_line'), t_('tables.ad_lines')),
+}
+
+
+def problem_summary(problems: list) -> str:
+    """'2 ad lines, 1 overlap' (kinds in the order first found)."""
+    kinds = {}
+    for p in problems:
+        kinds[p["kind"]] = kinds.get(p["kind"], 0) + 1
+    out = []
+    for k, n in kinds.items():
+        one, many = PROBLEM_SHORT.get(k, (k.replace("_", " "), k.replace("_", " ")))
+        out.append(f"{n} {one if n == 1 else many}")
+    return ", ".join(out)
 AD_PATTERNS = [
     r"opensubtitles", r"\baddic7ed\b", r"\bpodnapisi\b", r"\bsubscene\b", r"\byifysubtitles\b",
     r"\bexplosiveskull\b", r"\bsubdl\b",
@@ -979,12 +1681,10 @@ def parse_srt_text_ex(content: str) -> tuple:
         elif blocks:
             blocks[-1]["text_lines"].extend(lines)
             problems.append({"kind": "orphan_text", "block": len(blocks) - 1, "line": start_line,
-                             "detail": f"line {start_line}: \u201c{' / '.join(lines)[:60]}\u201d added to block "
-                                       f"{blocks[-1]['id']}"})
+                             "detail": t_('parse_srt_text_ex.line_start_line_p0_added_to', start_line=start_line, p0=' / '.join(lines)[:60], p1=blocks[-1]['id'])})
         else:
             problems.append({"kind": "orphan_text", "block": None, "line": start_line,
-                             "detail": f"line {start_line}: text before the first block: "
-                                       f"\u201c{' / '.join(lines)[:60]}\u201d"})
+                             "detail": t_('parse_srt_text_ex.line_start_line_text_before_the', start_line=start_line, p0=' / '.join(lines)[:60])})
     return blocks, problems
 
 
@@ -1034,14 +1734,14 @@ def check_subtitle(doc_or_blocks, extra_ad_patterns=(), is_srt=True, parse_probl
             problems.append({"kind": "odd_format", "block": i, "detail": b["timestamp"]})
         num = b["id"].strip()
         if b.get("_no_number") or not num.isdigit():
-            problems.append({"kind": "bad_number", "block": i, "detail": f"number \u201c{num}\u201d"})
+            problems.append({"kind": "bad_number", "block": i, "detail": t_('check_subtitle.number_num', num=num)})
         else:
             n = int(num)
             if n in seen_ids:
                 problems.append({"kind": "bad_number", "block": i, "detail": f"number {n} repeated"})
             elif n != prev_num + 1:
                 problems.append({"kind": "bad_number", "block": i,
-                                 "detail": (f"numbering starts at {n}, not 1" if prev_num == 0
+                                 "detail": (t_('check_subtitle.numbering_starts_at_n_not_1', n=n) if prev_num == 0
                                             else f"number {n} follows {prev_num}")})
             seen_ids.add(n)
             prev_num = n
@@ -1052,10 +1752,10 @@ def check_subtitle(doc_or_blocks, extra_ad_patterns=(), is_srt=True, parse_probl
             ns, _ = times[j]
             if ns < s:
                 problems.append({"kind": "out_of_order", "block": j,
-                                 "detail": f"block {blocks[j]['id']} starts before block {b['id']}"})
+                                 "detail": t_('check_subtitle.block_p0_starts_before_block_p1', p0=blocks[j]['id'], p1=b['id'])})
             elif e - ns > 100:
                 problems.append({"kind": "overlap", "block": i,
-                                 "detail": f"{e - ns} ms into block {blocks[j]['id']}"})
+                                 "detail": t_('check_subtitle.p0_ms_into_block_p1', p0=e - ns, p1=blocks[j]['id'])})
     return problems
 
 
@@ -1070,7 +1770,7 @@ def repair_blocks(blocks: list, problems: list, remove_ads: bool = True, is_srt:
     for i, b in enumerate(blocks):
         if i in ad_idx:
             removed.append(i)
-            log.append(f"removed ad/credit line: {' / '.join(b['text_lines'])[:70]}")
+            log.append(t_('repair_blocks.removed_ad_credit_line_p0', p0=' / '.join(b['text_lines'])[:70]))
             continue
         nb = {**b, "text_lines": list(b["text_lines"])}
         nb.pop("_no_number", None)
@@ -1086,7 +1786,7 @@ def repair_blocks(blocks: list, problems: list, remove_ads: bool = True, is_srt:
             keyed.append((last, item[0], item))
         ordered = [it for _, _, it in sorted(keyed, key=lambda x: (x[0], x[1]))]
         if [i for i, _ in ordered] != [i for i, _ in work]:
-            log.append("blocks sorted by start time")
+            log.append(t_('repair_blocks.blocks_sorted_by_start_time'))
         work = ordered
     out = [b for _, b in work]
     for k, b in enumerate(out):
@@ -1098,15 +1798,15 @@ def repair_blocks(blocks: list, problems: list, remove_ads: bool = True, is_srt:
             e2 = s + 1000
             if nxt is not None and nxt > s:
                 e2 = min(e2, nxt - 1)
-            log.append(f"block {b['id']}: end set to {ms_to_srt_time(e2)} (was {ms_to_srt_time(e)})")
+            log.append(t_('repair_blocks.block_p0_end_set_to_p1', p0=b['id'], p1=ms_to_srt_time(e2), p2=ms_to_srt_time(e)))
             e = e2
         if is_srt and nxt is not None and e - nxt > 100 and nxt > s:
-            log.append(f"block {b['id']}: overlap of {e - nxt} ms trimmed")
+            log.append(t_('repair_blocks.block_p0_overlap_of_p1_ms', p0=b['id'], p1=e - nxt))
             e = nxt - 1
         new_ts = make_timestamp(s, e)
         if is_srt and new_ts != b["timestamp"].strip():
             if timestamp_ms(b["timestamp"]) == (s, e):
-                log.append(f"block {b['id']}: timing rewritten in the standard form")
+                log.append(t_('repair_blocks.block_p0_timing_rewritten_in_the', p0=b['id']))
             b["timestamp"] = new_ts
             b["_repaired"] = True
         elif not is_srt and (s, e) != timestamp_ms(b["timestamp"]):
@@ -1117,7 +1817,7 @@ def repair_blocks(blocks: list, problems: list, remove_ads: bool = True, is_srt:
         for k, b in enumerate(out):
             b["id"] = str(k + 1)
         if renum:
-            log.append(f"{renum} block number(s) corrected (1..{len(out)})")
+            log.append(t_('repair_blocks.renum_block_number_s_corrected_1', renum=renum, p0=len(out)))
     return out, log, removed
 
 
@@ -1263,8 +1963,7 @@ def estimate_vs_actual(est: dict, usage, cost) -> str:
     e = est["total_cost"]
     diff = f" ({(cost - e) / e * 100:+.0f} %)" if e else ""
     real_in = usage.input + usage.cache_read + usage.cache_write
-    return (f"Estimate ~{format_usd(e)} · actual {format_usd(cost)}{diff} · input tokens "
-            f"{est.get('input_tokens', 0):,} → {real_in:,} · output {est.get('output_tokens', 0):,} → {usage.output:,}")
+    return (t_('estimate_vs_actual.estimate_p0_actual_p1_diff_input', p0=format_usd(e), p1=format_usd(cost), diff=diff, p2=est.get('input_tokens', 0), real_in=real_in, p3=est.get('output_tokens', 0), p4=usage.output))
 
 
 def cost_history_entry(model_id: str, n_blocks: int, est: dict, usage, cost) -> dict:
@@ -1387,6 +2086,93 @@ def strip_language_tag(stem: str) -> str:
 
 def default_output_name(input_path: str, target_code: str, ext: str = ".srt") -> str:
     return f"{strip_language_tag(Path(input_path).stem)}.{target_code}{ext}"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# SUBTITLE STATISTICS  (v0.10.1 · LY1)  —  the "At a glance" numbers of the left column
+# ═══════════════════════════════════════════════════════════════════════
+
+STATS_FAST_CPS = 20.0          # a block above this many characters per second is counted as "too fast"
+STATS_SHORT_GAP_MS = 100       # a gap between 0 and this is counted as "short"
+_SOUND_LABEL_RE = re.compile(r"[\[(][^\[\]()]{1,40}[\])]|♪|♫")
+_ITALIC_RE = re.compile(r"<i>|\{\\i1\}", re.I)
+_SPEAKER_RE = re.compile(r"^\s*(?:<[^>]+>|\{[^}]*\})*\s*[-–—]\s*\S")
+
+
+def visible_text(line: str) -> str:
+    """A subtitle line without <i>…</i> and {\\an8}-style tags."""
+    return _TAG_RE.sub("", line)
+
+
+def subtitle_stats(blocks: list) -> dict:
+    """Plain counts for one subtitle (never changes the blocks). Reading speed is characters per second of the
+    visible text (spaces count, line breaks do not); the full reading-speed check with profiles is RS1 (v0.10.2)."""
+    out = {"blocks": len(blocks), "length_ms": 0, "words": 0, "avg_cps": 0.0, "too_fast": 0, "longest_line": 0,
+           "overlaps": 0, "short_gaps": 0, "italic": 0, "sound_labels": 0, "speakers": 0}
+    timed, chars_total, dur_total = [], 0, 0
+    for b in blocks:
+        lines = [visible_text(l) for l in b.get("text_lines") or []]
+        text = "".join(l.strip() for l in lines)
+        out["words"] += sum(len(l.split()) for l in lines)
+        out["longest_line"] = max([out["longest_line"]] + [len(l.strip()) for l in lines])
+        raw = "\n".join(b.get("text_lines") or [])
+        out["italic"] += bool(_ITALIC_RE.search(raw))
+        out["sound_labels"] += bool(_SOUND_LABEL_RE.search(raw))
+        out["speakers"] += any(_SPEAKER_RE.match(l) for l in (b.get("text_lines") or []))
+        s, e = timestamp_ms(b.get("timestamp", ""))
+        if e <= 0 and s <= 0:
+            continue
+        timed.append((s, e))
+        dur = e - s
+        if dur > 0 and text:
+            chars_total += len(text)
+            dur_total += dur
+            if len(text) * 1000 / dur > STATS_FAST_CPS:
+                out["too_fast"] += 1
+    if timed:
+        out["length_ms"] = max(e for _, e in timed) - min(s for s, _ in timed)
+        timed.sort()
+        for (s0, e0), (s1, _) in zip(timed, timed[1:]):
+            if s1 < e0:
+                out["overlaps"] += 1
+            elif s1 - e0 < STATS_SHORT_GAP_MS:
+                out["short_gaps"] += 1
+    if dur_total:
+        out["avg_cps"] = round(chars_total * 1000 / dur_total, 1)
+    return out
+
+
+STAT_TILES = (   # key, label, tooltip — the AT A GLANCE tiles of the left column (LY1)
+    ("length", t_('tables.length_first_last'), t_('tables.from_the_start_of_the_first')),
+    ("words", t_('tables.words'), t_('tables.words_in_the_visible_text_tags')),
+    ("avg_cps", t_('tables.reading_speed_avg'), t_('tables.characters_per_second_over_all_blocks')),
+    ("too_fast", t_('tables.too_fast_20_cps'), t_('tables.blocks_shown_for_less_time_than')),
+    ("longest_line", t_('tables.longest_line'), t_('tables.characters_in_the_longest_line_streaming')),
+    ("overlaps", t_('tables.overlaps_short_gaps'), t_('tables.blocks_that_start_before_the_previous')),
+    ("italic", t_('tables.italic_sound_labels'), t_('tables.blocks_with_italic_text_blocks_with')),
+    ("speakers", t_('tables.speakers_dashes'), t_('tables.blocks_with_a_line_that_starts')),
+)
+
+
+def format_length(ms: int) -> str:
+    sec = max(0, int(round(ms / 1000)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} h {m} min"
+    return f"{m} min {s} s" if m else f"{s} s"
+
+
+def stats_display(s: dict) -> dict:
+    """The tile texts for subtitle_stats() (LY1)."""
+    return {"length": format_length(s["length_ms"]) if s["length_ms"] else "—",
+            "words": num(s['words'], ","),                    # UI1: region marks, translated units
+            "avg_cps": t_('stats.avg_cps', v=s['avg_cps']) if s["avg_cps"] else "—",
+            "too_fast": num(s['too_fast'], ","),
+            "longest_line": t_('stats.n_chars', n=s['longest_line']),
+            "overlaps": f"{num(s['overlaps'], ',')} · {num(s['short_gaps'], ',')}",
+            "italic": f"{num(s['italic'], ',')} · {num(s['sound_labels'], ',')}",
+            "speakers": num(s['speakers'], ",")}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1556,9 +2342,15 @@ def model_family_key(model_id_or_name: str) -> str:
     return ""
 
 
+def source_ui(code: str) -> str:
+    """UI1: where models or prices came from (override, live, cache, built-in), as the screen shows it."""
+    key = f"catalog_source.{str(code).replace('-', '_')}"
+    return t_(key) if key in srt_i18n.EN else str(code)
+
+
 def _short_price(x: float) -> str:
     """0.1 → '$0.10', 2.0 → '$2', 2.5 → '$2.5'."""
-    return f"${x:.2f}" if x < 1 else f"${x:g}"
+    return "$" + (num(x, ".2f") if x < 1 else num(x, "g"))
 
 
 def _money(cell: str):
@@ -1739,18 +2531,18 @@ class Catalog:
         """Short drop-down label: 'Claude Haiku 5.5 · $0.10/$0.50 · 1M ★' (fits the column)."""
         m, p, ctx_s = self._label_parts(model_id)
         price_s = (f"{_short_price(p['input'])}/{_short_price(p['output'])}" if p["input"] is not None
-                   else "price ?")
+                   else t_('label.price'))
         tag = " ★" if model_id == DEFAULT_MODEL else (" (older)" if re.search(r"-\d{8}$", model_id) else "")
         return f"{m['display_name']} · {price_s} · {ctx_s}{tag}"
 
     def long_label(self, model_id: str) -> str:
         """Full description for the tooltip."""
         m, p, ctx_s = self._label_parts(model_id)
-        price_s = (f"${p['input']:g} input / ${p['output']:g} output per million tokens ({p['source']} prices)"
-                   if p["input"] is not None else "Price unknown")
-        tag = ("\n★ Recommended: the cheapest current model" if model_id == DEFAULT_MODEL
-               else ("\nOlder model" if re.search(r"-\d{8}$", model_id) else ""))
-        return f"{m['display_name']}  ({model_id})\n{price_s}\nContext window: {ctx_s} tokens{tag}"
+        price_s = (t_('long_label.p0_g_input_p1_g_output', p0=p['input'], p1=p['output'], p2=source_ui(p['source']))
+                   if p["input"] is not None else t_('long_label.price_unknown'))
+        tag = (t_('long_label.recommended_the_cheapest_current_model') if model_id == DEFAULT_MODEL
+               else (t_('long_label.older_model') if re.search(r"-\d{8}$", model_id) else ""))
+        return t_('long_label.p0_model_id_price_s_context', p0=m['display_name'], model_id=model_id, price_s=price_s, ctx_s=ctx_s, tag=tag)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1788,9 +2580,8 @@ class UsageTotals:
 
     def summary(self, price: dict) -> str:
         c = self.cost(price)
-        cost_s = f"${c:.4f}" if c is not None else "unknown price"
-        return (f"{cost_s}  ({self.input:,} in · {self.output:,} out · "
-                f"{self.cache_read:,} cached · {self.calls} calls)")
+        cost_s = "$" + num(c, ".4f") if c is not None else t_('summary.unknown_price')
+        return (t_('summary.cost_s_p0_in_p1_out', cost_s=cost_s, p0=self.input, p1=self.output, p2=self.cache_read, p3=self.calls))
 
 
 BUILTIN_PRICES_CHECKED = "15 Oct 2026"
@@ -1800,21 +2591,21 @@ def format_usd(x) -> str:
     """$0.0171 under one dollar, $1.23 from one dollar; 'unknown' for None."""
     if x is None:
         return "unknown"
-    return f"${x:.4f}" if x < 1 else f"${x:,.2f}"
+    return "$" + (num(x, ".4f") if x < 1 else num(x, ",.2f"))          # UI1: region marks
 
 
 def price_source_text(catalog, price: dict) -> tuple:
     """(text, trustworthy) saying where the price used for a cost came from."""
     if price.get("input") is None:
-        return "price unknown: tokens are shown, the cost could not be calculated", False
+        return t_('price_source_text.price_unknown_tokens_are_shown_the'), False
     src = price.get("source")
     if src == "override":
-        return f"your {PRICING_OVERRIDE_PATH.name} file", True
+        return t_('price_source_text.your_name_file', name=PRICING_OVERRIDE_PATH.name), True
     if src in ("live", "cache"):
-        when = (datetime.fromtimestamp(catalog.prices_fetched_at).strftime("%d %b %Y")
-                if getattr(catalog, "prices_fetched_at", 0) else "date unknown")
-        return f"Anthropic pricing page, updated {when}", True
-    return f"built-in prices (checked {BUILTIN_PRICES_CHECKED}); they may be out of date", False
+        when = (date_ui(datetime.fromtimestamp(catalog.prices_fetched_at), "%d %b %Y")
+                if getattr(catalog, "prices_fetched_at", 0) else t_('price_source_text.date_unknown'))
+        return t_('price_source_text.anthropic_pricing_page_updated_when', when=when), True
+    return t_('price_source_text.built_in_prices_checked_builtin_prices', BUILTIN_PRICES_CHECKED=date_ui(datetime.strptime(BUILTIN_PRICES_CHECKED, "%d %b %Y"), "%d %b %Y")), False
 
 
 class CostLedger:
@@ -1850,9 +2641,16 @@ class CostLedger:
                 continue
             costs = [e["cost"] for e in es]
             amount = format_usd(None if None in costs else sum(costs))
-            label = self.LABELS[kind] + (f" ×{len(es)}" if len(es) > 1 else "")
+            label = t_(f"cost_kind.{kind}") + (f" ×{len(es)}" if len(es) > 1 else "")    # UI1 (LABELS = English)
             parts.append(f"{label} {amount}")
         return " + ".join(parts)
+
+
+def refused_row(block: dict) -> dict:
+    """v0.10.1 (RF1): a block the model declined, for the finish message: number, time, first words."""
+    s = timestamp_ms(block.get("timestamp", ""))[0]
+    text = " / ".join(l.strip() for l in block.get("text_lines") or [] if l.strip())
+    return {"id": block.get("id", ""), "time": ms_to_srt_time(s), "text": text[:48] + ("…" if len(text) > 48 else "")}
 
 
 def finish_summary(result: dict) -> tuple:
@@ -1861,24 +2659,25 @@ def finish_summary(result: dict) -> tuple:
     paid = result.get("engine") == "claude"
     cost = format_usd(result.get("cost")) if paid else "free"
     n_flag = result.get("flagged", 0)
-    flags = f"{n_flag} block(s) flagged" if n_flag else "no blocks flagged"
+    flags = t_('finish_summary.n_flag_block_s_flagged', n_flag=n_flag) if n_flag else t_('finish_summary.no_blocks_flagged')
     if result.get("cancelled"):
-        return None, (f"Cancelled — cost so far {cost}" if paid else "Cancelled")
+        return None, (t_('finish_summary.cancelled_cost_so_far_cost', cost=cost) if paid else t_('finish_summary.cancelled'))
     if result.get("failed"):                                            # v0.9.1 (X1): nothing was saved
-        return "failed", f"Failed — {result.get('fail_short') or 'see the Log'}" + (f" · cost {cost}" if paid else "")
+        return "failed", t_('finish_summary.failed_p0', p0=result.get('fail_short') or t_('finish_summary.see_the_log')) + (t_('finish_summary.cost_cost', cost=cost) if paid else "")
     if result.get("save_error"):
-        return "save_failed", f"Not saved — {result['save_error']}"
+        return "save_failed", t_('finish_summary.not_saved_p0', p0=result['save_error'])
     if not result.get("ok"):
-        return None, "Completed with errors — check the Activity Log" + (f" · cost {cost}" if paid else "")
+        return None, t_('finish_summary.completed_with_errors_check_the_activity') + (t_('finish_summary.cost_cost', cost=cost) if paid else "")
     kept = result.get("kept") or []
     if result.get("sample"):
-        return None, (f"Sample done — {result.get('translated', result.get('total', 0))} of "
-                      f"{result.get('total', 0)} blocks translated · {flags} · cost {cost}")
+        return None, (t_('finish_summary.sample_done_p0_of_p1_blocks', p0=result.get('translated', result.get('total', 0)), p1=result.get('total', 0), flags=flags, cost=cost))
     name = Path(result.get("saved_path") or "").name
     if kept:
-        return "finished", (f"Done with problems — saved {name} · {len(kept)} block(s) kept in the source "
-                            f"language · cost {cost}")
-    return "finished", f"Done — saved {name} · {flags} · cost {cost}"
+        return "finished", (t_('finish_summary.done_with_problems_saved_name_p0', name=name, p0=len(kept), cost=cost))
+    refused = result.get("refused") or []
+    if refused:                                                          # v0.10.1 (RF1)
+        return "finished", (t_('finish_summary.done_saved_name_p0_line_s', name=name, p0=len(refused), cost=cost))
+    return "finished", t_('finish_summary.done_saved_name_flags_cost_cost', name=name, flags=flags, cost=cost)
 
 
 class FreeLimitReached(RuntimeError):
@@ -1888,44 +2687,43 @@ class FreeLimitReached(RuntimeError):
 def failure_info(e: Exception, engine: str = "claude") -> dict:
     """v0.9.1 (X1): a failed batch in plain words.
     {kind, reason, short, advice}; kind = key | model | request | refused | limit | network | server | other."""
-    service = "api.anthropic.com" if engine == "claude" else "the MyMemory service (api.mymemory.translated.net)"
+    service = "api.anthropic.com" if engine == "claude" else t_('failure_info.the_mymemory_service_api_mymemory_translated')
     status = getattr(e, "status_code", None)
     name = type(e).__name__
     if isinstance(e, BatchRefused):
-        return {"kind": "refused", "reason": "Claude refused to translate this text.",
-                "short": "Claude refused the text", "advice": "Try another model, or translate the file in parts."}
+        return {"kind": "refused", "reason": t_('failure_info.claude_refused_to_translate_this_text'),
+                "short": t_('failure_info.claude_refused_the_text'), "advice": t_('failure_info.try_another_model_or_translate_the')}
     if isinstance(e, FreeLimitReached):
-        return {"kind": "limit", "reason": "MyMemory's free daily limit is used up.",
-                "short": "MyMemory daily limit reached", "advice": "Try again tomorrow, or use Claude."}
+        return {"kind": "limit", "reason": t_('failure_info.mymemory_s_free_daily_limit_is'),
+                "short": t_('failure_info.mymemory_daily_limit_reached'), "advice": t_('failure_info.try_again_tomorrow_or_use_claude')}
     if status == 401:
-        return {"kind": "key", "reason": "The API key was rejected (HTTP 401).", "short": "API key rejected",
-                "advice": "Check the key in ⚙ Settings → General (Edit), or create a new one at "
-                          "console.anthropic.com."}
+        return {"kind": "key", "reason": t_('failure_info.the_api_key_was_rejected_http'), "short": t_('failure_info.api_key_rejected'),
+                "advice": t_('failure_info.check_the_key_in_settings_general')}
     if status == 403:
-        return {"kind": "key", "reason": "The API key is not allowed to do this (HTTP 403).",
-                "short": "API key not allowed",
-                "advice": "Check the key and its workspace permissions in ⚙ Settings, or pick another model."}
+        return {"kind": "key", "reason": t_('failure_info.the_api_key_is_not_allowed'),
+                "short": t_('failure_info.api_key_not_allowed'),
+                "advice": t_('failure_info.check_the_key_and_its_workspace')}
     if status == 404:
-        return {"kind": "model", "reason": "The model was not found (HTTP 404).", "short": "model not found",
-                "advice": "Pick another model, or press ↻ next to the model list to refresh it."}
+        return {"kind": "model", "reason": t_('failure_info.the_model_was_not_found_http'), "short": t_('failure_info.model_not_found'),
+                "advice": t_('failure_info.pick_another_model_or_press_next')}
     if status in (400, 413, 422):
-        return {"kind": "request", "reason": f"The API did not accept the request ({_err(e)}).",
-                "short": f"request refused (HTTP {status})",
-                "advice": "Try a smaller batch size (OPTIONS › Edit…) or another model."}
+        return {"kind": "request", "reason": t_('failure_info.the_api_did_not_accept_the', p0=_err(e)),
+                "short": t_('failure_info.request_refused_http_status', status=status),
+                "advice": t_('failure_info.try_a_smaller_batch_size_translate')}
     if "Connection" in name or "Timeout" in name or (isinstance(e, OSError) and not status):
-        return {"kind": "network", "reason": f"Could not reach {service}.", "short": "no connection",
-                "advice": "Check the internet connection and try again."}
+        return {"kind": "network", "reason": t_('failure_info.could_not_reach_service', service=service), "short": t_('failure_info.no_connection'),
+                "advice": t_('failure_info.check_the_internet_connection_and_try')}
     if status == 429 or (status and status >= 500):
-        return {"kind": "server", "reason": f"The service is busy or not answering ({_err(e)}).",
-                "short": f"service error (HTTP {status})", "advice": "Wait a minute and try again."}
-    return {"kind": "other", "reason": _err(e) or name, "short": "error", "advice": "See the Log tab for details."}
+        return {"kind": "server", "reason": t_('failure_info.the_service_is_busy_or_not', p0=_err(e)),
+                "short": t_('failure_info.service_error_http_status', status=status), "advice": t_('failure_info.wait_a_minute_and_try_again')}
+    return {"kind": "other", "reason": _err(e) or name, "short": "error", "advice": t_('failure_info.see_the_log_tab_for_details')}
 
 
 def nothing_translated_info(engine: str) -> dict:
     """v0.9.1 (X1): every block came back unchanged without an error (e.g. MyMemory with the same language)."""
-    return {"kind": "unchanged", "reason": "Nothing was translated: every block came back unchanged.",
-            "short": "nothing translated",
-            "advice": "Check the source and target languages" + (", or try Claude." if engine != "claude" else ".")}
+    return {"kind": "unchanged", "reason": t_('nothing_translated_info.nothing_was_translated_every_block_came'),
+            "short": t_('nothing_translated_info.nothing_translated'),
+            "advice": t_('nothing_translated_info.check_the_source_and_target_languages') + (t_('nothing_translated_info.or_try_claude') if engine != "claude" else ".")}
 
 
 # ── v0.9.1 (X11): check for updates ──────────────────────────────────
@@ -2206,13 +3004,20 @@ def _request_options(model_info: dict) -> dict:
     return opts
 
 
+REFUSAL_MAX_DEPTH = 6      # v0.10.1 (RF1): 60 blocks → 6 halvings reach one block; shared with the max_tokens split
+
+
 def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
                            model_info: dict, glossary: list, ctx_text: str,
-                           translate_cues: bool, usage: UsageTotals, depth: int = 0) -> list:
+                           translate_cues: bool, usage: UsageTotals, depth: int = 0,
+                           _resent: bool = False) -> list:
     """
     Translate one batch. Returns new block dicts (same order). Lines that
     could not be translated keep the source text and are flagged with
     block["_untranslated"] = True so the QC pass can retry them.
+    v0.10.1 (RF1): a refusal never leaves this function as an error the caller retries. The batch is resent once,
+    then split in halves down to the refused block; that block is tried once without the context text and, if
+    still refused, kept in the original language and flagged block["_refused"] = True.
     """
     results = [{**b, "text_lines": b["text_lines"][:]} for b in blocks]
     prompt, items = build_batch_prompt(blocks, translate_cues)
@@ -2237,9 +3042,22 @@ def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
     usage.add(resp.usage)
 
     if resp.stop_reason == "refusal":
-        raise BatchRefused("the model declined this batch (safety filter)")
+        again = dict(client=client, src_label=src_label, tgt_label=tgt_label, model_info=model_info,
+                     glossary=glossary, translate_cues=translate_cues, usage=usage, _resent=True)
+        if not _resent:                                              # 1. the same text, once more
+            return claude_translate_batch(blocks=blocks, ctx_text=ctx_text, depth=depth, **again)
+        if len(blocks) > 1:                                          # 2. halves, down to the refused block
+            if depth >= REFUSAL_MAX_DEPTH:
+                raise BatchRefused("the model declined this batch (safety filter)")
+            mid = len(blocks) // 2
+            return (claude_translate_batch(blocks=blocks[:mid], ctx_text=ctx_text, depth=depth + 1, **again)
+                    + claude_translate_batch(blocks=blocks[mid:], ctx_text=ctx_text, depth=depth + 1, **again))
+        if ctx_text:                                                 # 3. one block, without the reference text
+            return claude_translate_batch(blocks=blocks, ctx_text="", depth=depth, **again)
+        results[0]["_refused"] = True                                # 4. kept in the original, listed at the end
+        return results
     if resp.stop_reason == "max_tokens":
-        if len(blocks) > 1 and depth < 6:
+        if len(blocks) > 1 and depth < REFUSAL_MAX_DEPTH:
             mid = len(blocks) // 2
             left  = claude_translate_batch(client, blocks[:mid], src_label, tgt_label, model_info,
                                            glossary, ctx_text, translate_cues, usage, depth + 1)
@@ -2292,6 +3110,9 @@ def extract_names(client, blocks: list, model_info: dict, src_label: str) -> tup
         **opts,
     )
     usage.add(resp.usage)
+    if getattr(resp, "stop_reason", "") == "refusal":                # v0.10.1 (RF1): no names, the run goes on
+        usage.declined = True
+        return [], usage
     text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
     try:
         data = json.loads(text)
@@ -2367,14 +3188,14 @@ def qc_block(src: dict, out: dict, glossary: list, translate_cues: bool) -> list
     if translatable:
         s_text, o_text = " ".join(s_lines), " ".join(o_lines)
         if out.get("_untranslated"):
-            issues.append(("untranslated", "no translation returned"))
+            issues.append(("untranslated", t_('qc_block.no_translation_returned')))
         elif _norm(s_text) == _norm(o_text) and _word_count(s_text) >= 3:
-            issues.append(("unchanged", "text identical to source"))
+            issues.append(("unchanged", t_('qc_block.text_identical_to_source')))
         for j, (a, b) in enumerate(zip(s_lines, o_lines)):
             if a.strip() and not is_passthrough(a, translate_cues) and not b.strip():
                 issues.append(("empty_line", f"line {j + 1} empty"))
         if re.search(r"\{T\d+\}", o_text):
-            issues.append(("placeholder", "tag placeholder left in text"))
+            issues.append(("placeholder", t_('qc_block.tag_placeholder_left_in_text')))
         miss = glossary_violations(s_text, o_text, glossary)
         if miss:
             issues.append(("name", "missing: " + ", ".join(miss)))
@@ -2433,8 +3254,8 @@ LANGUAGES = [
 ]
 _LANG_LABEL = {code: label for code, label, _ in LANGUAGES}
 
-BATCH_OPTIONS  = [(10, "10  — Conservative"), (25, "25  — Recommended"), (40, "40  — Fast"), (50, "50  — Max throughput")]
-WORKER_OPTIONS = [(1, "1  — Safe / sequential"), (3, "3  — Moderate"), (5, "5  — Recommended"), (8, "8  — High-rate plan only")]
+BATCH_OPTIONS  = [(10, t_('tables.10_conservative')), (25, t_('tables.25_recommended')), (40, t_('tables.40_fast')), (50, t_('tables.50_max_throughput'))]
+WORKER_OPTIONS = [(1, t_('tables.1_safe_sequential')), (3, t_('tables.3_moderate')), (5, t_('tables.5_recommended')), (8, t_('tables.8_high_rate_plan_only'))]
 SAMPLE_BLOCKS  = 20
 
 
@@ -2442,406 +3263,108 @@ SAMPLE_BLOCKS  = 20
 # HELP TEXT
 # ═══════════════════════════════════════════════════════════════════════
 
-HELP_TEXT = f"""\
-{APP_TITLE}
-Subtitle translator and repair tool (formerly "SRT Subtitle Translator").
-
-WHAT IT DOES
-------------
-Opens a text subtitle (SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, TTML),
-checks it for problems, translates every dialogue block into the
-chosen language and saves a new subtitle with the same structure:
-timings and line counts are kept, ASS styles and positions too.
-
-THE WINDOW
-----------
-Toolbar        Open… (Ctrl+O), Recent ▾ (the last 8 files), Settings,
-               Help ▾ (Help, Translation engines, Check for updates…,
-               About). Click the logo or the name for About.
-Left side      The job: SOURCE (file, format, encoding, blocks,
-               language, Repair status, Context file), LANGUAGES,
-               ENGINE (provider and model), OPTIONS (summary and
-               Edit…), then the estimated cost and Start / Sample /
-               Cancel.
-Right side     Subtitles, Names, Sync and Log tabs (Ctrl+1, 2, 3, 4).
-Divider        Drag the divider between the two sides to make either
-               side wider; when the window is resized both sides keep
-               their proportion. Double-click the divider (or
-               Settings → General → Reset layout) to go back to the
-               default. The position is remembered.
-Status bar     What is happening, the progress bar, the last cost and
-               an "Open folder" link after a saved run.
-Keyboard       Ctrl+O open · Ctrl+Enter start · Esc cancel a run ·
-               Ctrl+1/2/3/4 tabs · Ctrl+S save the log (Log tab) ·
-               F1 this Help.
-
-NEW IN v0.10.0
---------------
-Sync tab       Fixes the timing of a subtitle. Methods on the left:
-               AUTOMATIC first (to another subtitle, to the video,
-               to a track inside a video), then CHECK, then
-               FINE-TUNE (by hand). The result is one sentence, the
-               key numbers (offset, speed, cuts), a preview of the
-               old and new times and a picture of the timing.
-To another     Choose a reference: a subtitle of the same film that is
-subtitle       in sync with your video, in any language (only the
-               timing is compared: when text is on screen). Analyse
-               finds the offset, a frame-rate difference and cuts
-               (another version of the film, with scenes added or
-               removed). The result is one sentence with Fix it, the
-               key numbers, a preview with the reference line next to
-               each line, and the timeline (reference, now, after).
-               Confidence below 0.5: check the preview first; the app
-               asks before it applies. "? Cannot tell" (e.g. another
-               film) changes nothing.
-To the video   Choose the video (the one next to the subtitle with the
-               same name is suggested) and its audio track (the one in
-               the subtitle's language). The app finds where people
-               speak (in the centre channel of 5.1 sound, where film
-               dialogue is) and matches the subtitle to it: offset,
-               frame rate, cuts and uneven timing, as above. Reading
-               the audio takes about 20–60 s for a film and is kept
-               for the next time. Long stretches of speech with no
-               subtitle are listed in the report (a scene that is not
-               in the subtitle's version). Music and noise lower the
-               confidence. The audio finds offset and speed
-               reliably; cuts (another version of the film) only
-               sometimes: for those, sync to a subtitle of the same
-               version as your video.
-Reference      With a video next to the subtitle, "Check the reference
-check          against the video's audio" (To another subtitle) tells
-               whether the reference itself is in sync before you
-               trust it.
-Track in a     Use a subtitle inside a video (MKV, MP4…) as the
-video          reference: pick one of its text tracks.
-Check sync     The same comparison, status only: ✅ In sync ·
-               ⚠ Constant offset · ⚠ Speed drift · ⚠ Offset and drift
-               · ⚠ Uneven timing · ⛔ Different cut · ? Cannot tell.
-               Fix it… opens the sync with the result. SOURCE shows
-               the status, e.g. "⚠ +2.5 s vs Movie.pt.srt" (+ = the
-               subtitle is late now).
-Check on load  When a subtitle is opened, it is compared with the
-               context file or with another subtitle of the same film
-               next to it (Movie.pt.srt for Movie.en.srt). It only
-               reports. Settings → Output → SYNC CHECK turns it off.
-Check a folder Every subtitle in a folder is compared with the loaded
-               one; one table with the status of each, Copy report and
-               Save report… Nothing is changed.
-From video…    Open a video (toolbar From video…, Open…, Recent or drag
-               and drop: MKV, MP4, M4V, MOV, WEBM, AVI). Its subtitle
-               tracks are listed with language, title, format, flags
-               (default, forced, SDH) and the number of lines; the one
-               in the source language is picked. Picture tracks (PGS,
-               VobSub) are listed but need text recognition (OCR),
-               which is not supported. Load and translate (SOURCE shows
-               "from MKV · track 3"; the translation is saved next to
-               the video as Movie.pt-BR.srt), Use as sync reference, or
-               Save as file… (Movie.en.srt; ASS tracks stay ASS with
-               their styles). The video itself is never changed.
-Video tools    Sync to the video and subtitles inside MKV/MP4 need
-(FFmpeg)       FFmpeg, the free video toolkit (LGPL). It is not part
-               of the app: the first time it is needed the app offers
-               to download it (about 81 MB, once, into
-               ~/.srt_studio/tools/ffmpeg) or to use an ffmpeg.exe you
-               already have. Settings → General → VIDEO TOOLS shows
-               which one is used (the file chosen there, then the
-               download, then the PATH).
-Shift          Moves every line by the same amount. Subtitles that
-               appear too late need a negative value (−2.35 or
-               00:00:02,350); the −1 s … +1 s buttons nudge it.
-Frame rate     For a subtitle that drifts more and more: it was made
-               for another frame rate (PAL 25 fps against film
-               23.976 fps). Pick a preset or type both rates.
-Two points     Type when a line near the start and one near the end
-               are really spoken: offset and speed are fixed together.
-Hints          With nothing to compare against, the tab looks at the
-               subtitle alone (a first line unusually late or early,
-               lines after the end of the video) and offers Try it,
-               which fills in Fine-tune.
-Apply / Undo   Apply gives the loaded subtitle the new times (in the
-               app only; a translation started afterwards uses them).
-               A second Apply goes on top of the first. Undo sync
-               brings back the times the file had when it was opened.
-               SOURCE shows "Sync ✓ synced: +2.350 s"; the Subtitles
-               table can show only the moved lines (Synced).
-Save synced    Writes the synced subtitle, in its own format (ASS
-copy           styles, comments and drawings move with it). Saving
-               over the original writes <name>.bak first; an older
-               .bak is never replaced (.bak2, .bak3…).
-               To sync a subtitle that is already translated, open it
-               as the source, sync it and Save synced copy: no
-               translation is needed.
-Sync report    Every applied sync has a report: file, method, offset
-               and speed, blocks moved, blocks clamped at 0:00 or
-               dropped (they ended before the film starts), a before
-               and after sample, the output and backup files.
-               Report… shows it, with Copy and Save as .txt.
-
-NEW IN v0.9.1
--------------
-Failed runs    If a run cannot work (the API key is rejected, the
-               model does not exist, no internet connection, the
-               MyMemory daily limit is used up) it stops at once. No
-               file is written and no AI notice is added. A
-               "Translation failed" message says what happened and
-               what to do (Open Settings for a key problem; Show log).
-               If only some batches fail, the file is saved and the
-               message counts only the blocks that really changed as
-               translated; the others are named as "kept in the
-               source language" and marked ⚑.
-MyMemory       The AI notice is fully in the target language, e.g.
-notice         "Legendas traduzidas por IA (MyMemory)".
-About          Help ▾ › About SRT Studio (or click the logo): author,
-               contact email, GitHub page, Reddit (r/SRTStudio),
-               licence and what the app does. The email, GitHub and
-               Reddit links can be clicked; without a mail program
-               the address is copied to the clipboard. "Copy" copies
-               the version details for a bug report.
-Check for      Help ▾ › Check for updates… asks GitHub for the latest
-updates        release (nothing else is sent, nothing is downloaded).
-               Settings → General → UPDATES can do it at start, at
-               most once a day (off by default); a newer version then
-               shows a link in the status bar.
-Title bar      The window's title bar icon has no dark square, and
-               the title bar is dark like the app (Settings → General
-               → Dark title bar; Windows 10 and 11).
-Subtitles      Before a run the Source column uses the width; when
-table          translations arrive Source and Translation share it.
-               Drag a column edge to set the widths yourself (kept
-               until you open another file).
-Fixed          The double-arrow cursor of the divider no longer stays
-               on over the whole window.
-
-NEW IN v0.9.0
--------------
-New name       SRT Studio (formerly SRT Subtitle Translator). Your
-               settings, API key and names are imported once from the
-               old settings file, which is kept as it was.
-New layout     Toolbar, adjustable divider, one Subtitles table
-               (source and translation side by side), status bar.
-               Nothing scrolls in the left column.
-All formats    SRT, ASS/SSA, WebVTT (.vtt), MicroDVD (.sub, asks for
-               the frame rate if the file does not say it), SAMI
-               (.smi), TTML, MPL2/TMP (.txt). Output: the same format
-               as the source (ASS stays ASS, styles intact) or always
-               SRT (Settings → Output). Picture subtitles (.sup PGS,
-               VobSub .idx/.sub) need OCR and are refused.
-Repair         On load the subtitle is checked: text without a timing
-               line (kept, never dropped), unreadable timings, ends
-               before it starts, zero duration, overlaps, wrong order,
-               block numbers, non-standard timing, and ad or credit
-               lines ("Subtitles by …", "www.OpenSubtitles.org",
-               "Subtitulado por …"). SOURCE › Repair › Review… lists
-               them; Repair fixes them in the app (the file on disk is
-               not changed unless you "Save repaired copy…", which
-               writes a .bak first when it replaces the original).
-               ASS files may overlap by design: only ad lines and
-               impossible durations are checked there.
-AI notice      A full run adds one short block in the target language
-               at the start, e.g. "Legendas traduzidas por IA (Claude
-               Haiku 5.5)", ending at least 0.2 s before the first
-               dialogue (at the end if there is no room). Options or
-               Settings → Output: on/off, your own text, seconds.
-Languages      32 languages, incl. Thai, Russian, Ukrainian, Greek,
-               Hebrew, Hindi, Polish, Dutch, Swedish, Norwegian,
-               Danish, Finnish, Czech, Hungarian, Romanian, Turkish,
-               Indonesian, Vietnamese, Chinese Traditional. Detection
-               by alphabet first, then by common words; "language ?"
-               when it cannot tell (pick it in LANGUAGES).
-Sample from    Sample (20 blocks) from the middle (busiest dialogue
-               after the opening) or from the start.
-Encoding       Settings → Output: UTF-8 with BOM (default), UTF-8
-               without BOM, or the same as the source (falls back to
-               UTF-8 with BOM when the source encoding cannot hold the
-               translation).
-Estimate vs    After every Claude run the Log shows the estimate next
-actual         to the real cost and tokens; the last 50 runs are kept
-               to improve the estimate later.
-Save log…      Log tab: saves the Activity Log as a text file.
-Drag and drop  Drop a subtitle anywhere on the window (needs the
-               tkinterdnd2 package; the app offers to install it).
-
-SUBTITLES TAB
--------------
-One row per block: number, time, source, translation, ⚑ flag.
-Show: All · Flagged (quality-control warnings) · Repaired. Search
-finds text or a block number. The strip under the table shows the
-selected block in full. The translation column fills while a run is
-going.
-
-NEW IN v0.8.1
--------------
-Finish message When a translation is saved, a "Translation finished"
-               message shows the file, the flagged blocks, the real
-               cost of this run next to the estimate, the total for
-               this subtitle (run + sample runs + name detection) and
-               where the prices came from. Turn it off in Settings →
-               OUTPUT ("Show a message when a translation finishes").
-               If saving fails, the message says why, shows what the
-               run cost, and offers Save as… so the work is not lost.
-Names per file The names list belongs to the subtitle that is loaded.
-               Loading a different subtitle clears it (and loads that
-               subtitle's own .names.txt). If the list has names that
-               are not saved, the app asks first.
-Unicode files  Subtitles saved as UTF-16 or UTF-32 load.
-Model labels   "Claude Haiku 5.5 · $0.10/$0.50 · 1M ★" (input /
-               output price per million tokens, context, ★ =
-               recommended). Hover for the full details.
-Safe saving    Settings and subtitles are written to a temporary file
-               first and then swapped in.
-
-NAMES
------
-Names tab: one per line (people, schools, companies, brands).
-"Auto-detect" asks Claude to list them from the file for you to
-review. A <file>.names.txt next to the subtitle is loaded
-automatically and can be saved with "Save next to the subtitle".
-
-CONTEXT FILE
-------------
-SOURCE › Context › + add: the same film in another language (any
-format). Only the lines around each batch (by time) are sent, so the
-extra cost is small. Claude only.
-
-QUALITY CONTROL
----------------
-Each block is checked after the run: unchanged text, missing lines,
-lost tags and missing names are flagged. Unchanged blocks are
-retranslated once automatically. The QC report is in the Log;
-flagged blocks are marked ⚑ in the Subtitles tab.
-
-COST
-----
-Before a run the estimate shows the expected cost (approx., or exact
-input count with ↻ exact). After a run the real cost comes from the
-token counts the API reports: input, output and cached tokens, each
-at its own price. The finish message shows the cost of this run, the
-estimate, the total for this subtitle and where the prices came from.
-Prices come from Anthropic's pricing page (refreshed daily); a
-pricing.json next to the app overrides them; a built-in table is the
-fallback.
-
-SETTINGS (⚙)
-------------
-General   Claude API key (stored only on this computer, sent only to
-          api.anthropic.com), models and prices with Refresh now,
-          the price override file (pricing.json next to the app:
-          found / not present, Open folder, Copy path; copy
-          pricing.example.json to pricing.json to use one), Reset
-          layout, Dark title bar, and UPDATES (Check for updates at
-          start, Check now).
-Output    Show a message when a translation finishes; Output format
-          (same as the source / always SRT); Encoding; AI notice
-          (on/off, text, seconds).
-Repair    Remove ad and credit lines when repairing; extra patterns.
-Files     Where the settings file (~/.srt_studio_config.json) and the
-          last output folder are.
-
-OPTIONS (Edit…)
----------------
-Batch size (blocks per API call), workers (simultaneous calls),
-translate hearing-impaired cues, save next to the source file, AI
-notice on/off, Sample from (middle / start).
-
-TRANSLATION ENGINES
--------------------
-Claude (recommended): needs an API key from console.anthropic.com.
-Understands tone, humour, slang and context.
-MyMemory (free): no key, literal, limited daily volume.
-
-RUNNING FROM SOURCE
--------------------
-Started as a Python script (SRT Studio.bat), the app checks its
-packages first. If one is missing, an "Install dependencies"
-question with the app's name and icon appears in front of the other
-windows. The Windows exe has everything built in and never asks.
-
-ABOUT
------
-{APP_NAME} by {APP_AUTHORS}. Licence {APP_LICENCE}.
-Contact {APP_CONTACT} · GitHub {APP_REPO_URL.replace("https://", "")}
-· Reddit r/SRTStudio. Help ▾ › About shows the links.
-"""
+HELP_TEXT = t_('help.text', APP_TITLE=APP_TITLE, APP_NAME=APP_NAME, APP_AUTHORS=APP_AUTHORS, APP_LICENCE=APP_LICENCE, APP_CONTACT=APP_CONTACT, p0=APP_REPO_URL.replace("https://", ""))
 
 
-ENGINE_HELP_TEXT = """\
-TRANSLATION ENGINES
--------------------
-The app can translate with two different services. Pick one in
-ENGINE › Provider. Everything else (file loading, repair, structure
-checks, output naming) works the same way for both.
-
-CLAUDE (ANTHROPIC)  (recommended)
----------------------------------
-What it is   Anthropic's Claude language models, called through
-             your own API key from console.anthropic.com.
-
-How it works The subtitle is cut into batches of blocks (Options →
-             batch size). Each batch is sent with instructions
-             about tone, names and line structure; several batches
-             run at the same time (workers). The reply is checked
-             block by block, anything missing or unchanged is sent
-             again, and the real cost is reported.
-
-Quality      Understands context, humour, slang, register and
-             hearing-impaired cues. Keeps names from the Names
-             list. Can use a context file in another language.
-
-Cost         Pay per token. The estimate shows the price before
-             you start; a 90-minute film costs a few cents with
-             Haiku 5.5 and well under a dollar with the larger
-             models. Prices come from Anthropic's pricing page and
-             are refreshed daily.
-
-Needs        An API key (⚙ Settings) and an internet connection.
-             The key is stored only on this computer.
-
-MYMEMORY  (free)
-----------------
-What it is   A public translation-memory service
-             (mymemory.translated.net) with a free web API.
-
-How it works Each subtitle line is sent on its own, one at a
-             time, with no context from the lines around it.
-             Lines that fail are kept in the original language.
-
-Quality      Literal, phrase-by-phrase. Good for a quick test or
-             for very simple dialogue; names, jokes and idioms
-             are often translated word for word.
-
-Cost         Free, no key. The service limits anonymous use to a
-             few thousand characters per day, so long films may
-             stop part-way; wait a day or use Claude.
-
-Limits       No context file, no name preservation, no quality-
-             control repair pass, slower (one request per line).
-
-WHICH ONE?
-----------
-Use Claude for anything you will actually watch. Use MyMemory to
-try the app without an account or to check that a file opens.
-"""
+ENGINE_HELP_TEXT = t_('help.engines')
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# DRAG-AND-DROP HELPER
+# DRAG AND DROP  (v0.10.1 · AF2: WM_DROPFILES; tkinterdnd2 removed)
 # ═══════════════════════════════════════════════════════════════════════
 
-def _try_enable_dnd(widget, callback, on_enter=None, on_leave=None) -> bool:
+class FileDrop:
+    """Files dropped onto a top-level window, through the plain shell message WM_DROPFILES.
+    Replaces tkinterdnd2: its OLE drop target (RegisterDragDrop) could block for good while
+    the window was being built when the previous run of the exe had been ended hard (Task
+    Manager, crash, power loss). on_drop(paths) runs on the Tk thread (from the window procedure).
+    Copied from MD Converter v0.3.0 (mdc_winsys.FileDrop), unchanged apart from IS_WIN."""
+
+    WM_DROPFILES = 0x0233
+    GWLP_WNDPROC = -4
+
+    def __init__(self, hwnd: int, on_drop):
+        self.hwnd = hwnd
+        self.on_drop = on_drop
+        self._old = None
+        self._proc = None
+        if os.name != "nt" or not hwnd:
+            return
+        import ctypes
+        from ctypes import wintypes
+        u, sh = ctypes.windll.user32, ctypes.windll.shell32
+        lresult = ctypes.c_ssize_t
+        wndproc = ctypes.WINFUNCTYPE(lresult, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        u.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                      wintypes.LPARAM]
+        u.CallWindowProcW.restype = lresult
+        u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        u.SetWindowLongPtrW.restype = ctypes.c_void_p
+        sh.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_wchar_p, wintypes.UINT]
+        sh.DragQueryFileW.restype = wintypes.UINT
+        sh.DragFinish.argtypes = [ctypes.c_void_p]
+        sh.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        self._u, self._sh, self._ct = u, sh, ctypes
+
+        def proc(h, msg, wp, lp):
+            if msg == self.WM_DROPFILES:
+                paths = []
+                try:
+                    for i in range(sh.DragQueryFileW(wp, 0xFFFFFFFF, None, 0)):
+                        n = sh.DragQueryFileW(wp, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        sh.DragQueryFileW(wp, i, buf, n + 1)
+                        paths.append(buf.value)
+                finally:
+                    sh.DragFinish(wp)
+                try:
+                    if paths:
+                        self.on_drop(paths)
+                except Exception:
+                    pass
+                return 0
+            return u.CallWindowProcW(self._old, h, msg, wp, lp)
+
+        self._proc = wndproc(proc)   # kept on self: the window calls it until release()
+        self._old = u.SetWindowLongPtrW(hwnd, self.GWLP_WNDPROC, ctypes.cast(self._proc, ctypes.c_void_p))
+        if self._old:
+            sh.DragAcceptFiles(hwnd, True)
+        else:
+            self._proc = None
+
+    @property
+    def active(self) -> bool:
+        return self._proc is not None
+
+    def release(self) -> None:
+        """Gives the window its own procedure back (before it is destroyed)."""
+        if self._proc is None:
+            return
+        try:
+            self._sh.DragAcceptFiles(self.hwnd, False)
+            self._u.SetWindowLongPtrW(self.hwnd, self.GWLP_WNDPROC, self._old)
+        except Exception:
+            pass
+        self._proc = None
+
+
+def open_in_file_manager(folder) -> None:
+    """LX1: a folder in the desktop's file manager on Linux (xdg-open) and macOS (open); raises when neither works."""
+    cmd = ["open" if sys.platform == "darwin" else "xdg-open", str(folder)]
     try:
-        import tkinterdnd2 as dnd  # type: ignore
-        # Load the tkdnd Tcl package into this interpreter. A plain tk.Tk() root never
-        # does it, so without this call drop_target_register fails and DnD stays off.
-        dnd.TkinterDnD.require(widget.winfo_toplevel())
-        widget.drop_target_register(dnd.DND_FILES)
-        widget.dnd_bind("<<Drop>>", lambda e: callback(_clean_dnd_path(e.data)))
-        if on_enter:
-            widget.dnd_bind("<<DragEnter>>", lambda e: on_enter())
-        if on_leave:
-            widget.dnd_bind("<<DragLeave>>", lambda e: on_leave())
-        return True
-    except Exception:
-        return False
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        if not webbrowser.open(Path(folder).as_uri()):
+            raise
+
+
+def hwnd_of(tk_widget_id: int) -> int:
+    """Top-level window handle for a Tk winfo_id() (as MD Converter)."""
+    if os.name != "nt":
+        return 0
+    import ctypes
+    return ctypes.windll.user32.GetParent(tk_widget_id) or tk_widget_id
 
 
 def _clean_dnd_path(raw: str) -> str:
@@ -2922,13 +3445,15 @@ def _no_wheel(widget):
 _GEOMETRY_RE = re.compile(r"^(\d{3,4})x(\d{3,4})([+-]\d+)([+-]\d+)$")
 DEFAULT_GEOMETRY = "1280x800"
 MIN_SIZE = (1100, 700)
-DEFAULT_LEFT_PX = 460            # at the default width: long language names fit in full
-LEFT_MIN_PX, RIGHT_MIN_PX, LEFT_MAX_SHARE = 420, 420, 0.60
+DEFAULT_LEFT_PX = 330            # v0.10.1 (LY1): the left column holds only the subtitle and its numbers (was 460)
+LEFT_MIN_PX, RIGHT_MIN_PX, LEFT_MAX_SHARE = 300, 765, 0.60     # right minimum = the width checked at 1100 × 700
+LAYOUT_ID = "ly1"                # a divider position saved before LY1 is ignored once
+TAB_NAMES_LY1 = ("overview", "translate", "sync", "fix", "convert", "log")
 SAMPLE_WHERE = [("middle", "middle"), ("start", "start")]
-OUTPUT_FORMATS = [("same", "Same as the source (ASS stays ASS)"), ("srt", "Always SRT")]
-OUTPUT_ENCODINGS = [("utf-8-sig", "UTF-8 with BOM (recommended)"), ("utf-8", "UTF-8 without BOM"),
-                    ("same", "Same as the source")]
-ENGINES = [("claude", "Claude (Anthropic)"), ("free", "MyMemory (free)")]
+OUTPUT_FORMATS = [("same", t_('tables.same_as_the_source_ass_stays')), ("srt", t_('tables.always_srt'))]
+OUTPUT_ENCODINGS = [("utf-8-sig", t_('tables.utf_8_with_bom_recommended')), ("utf-8", t_('tables.utf_8_without_bom')),
+                    ("same", t_('tables.same_as_the_source'))]
+ENGINES = [("claude", "Claude (Anthropic)"), ("free", t_('tables.mymemory_free'))]
 
 
 def clamp_left(width_px: int, left_px: int) -> int:
@@ -3049,7 +3574,9 @@ def app_version_info(tk_patchlevel: str = "") -> str:
     else:
         osname = sys.platform
     return " · ".join(p for p in (f"{APP_NAME} {APP_VERSION.lstrip('v')}",
-                                  "Windows exe" if IS_FROZEN else "running from source", osname,
+                                  (t_('app_version_info.windows_exe') if os.name == "nt" else
+                                   t_('app_version_info.linux_build')) if IS_FROZEN else
+                                  t_('app_version_info.running_from_source'), osname,
                                   f"Python {sys.version.split()[0]}",
                                   f"Tk {tk_patchlevel}" if tk_patchlevel else "") if p)
 
@@ -3095,7 +3622,11 @@ class App(tk.Tk):
         self._enc_short        = ""
         self._recent           = prune_recent(cfg.get("recent_files") or [])
         self._cost_history     = cfg.get("cost_history") or []
-        self._left_ratio       = float(win.get("left_ratio") or 0) or None
+        self._left_ratio       = (float(win.get("left_ratio") or 0) or None) if win.get("layout") == LAYOUT_ID else None
+        self._enc_choices      = dict(cfg.get("encoding_choices") or {})   # v0.10.1 (EN1): sha256 → code page
+        self._names            = ""        # v0.10.1 (LY1): the names list of the loaded subtitle (model, no widget)
+        self._names_win        = None      # the Names window while it is open
+        self._names_busy       = False     # auto-detect running
 
         # Vars
         self.source_lang    = tk.StringVar(value=cfg.get("source_lang", "en-US"))
@@ -3109,6 +3640,10 @@ class App(tk.Tk):
         self.finish_message = tk.BooleanVar(value=cfg.get("finish_message", True))
         self.output_format  = tk.StringVar(value=cfg.get("output_format", "same"))
         self.output_enc     = tk.StringVar(value=cfg.get("output_encoding", "utf-8-sig"))
+        rtl = cfg.get("rtl_output") if isinstance(cfg.get("rtl_output"), dict) else {}      # v0.10.1 (RT1)
+        self.rtl_on         = tk.BooleanVar(value=rtl.get("enabled", True))
+        self.rtl_method     = tk.StringVar(value=rtl.get("method", "smart") if rtl.get("method") in
+                                           ("smart", "basic", "off") else "smart")
         notice = cfg.get("ai_notice") if isinstance(cfg.get("ai_notice"), dict) else {}
         self.notice_on      = tk.BooleanVar(value=notice.get("enabled", True))
         self.notice_text    = tk.StringVar(value=notice.get("text", ""))
@@ -3117,6 +3652,8 @@ class App(tk.Tk):
         self._ad_extra      = list(cfg.get("ad_patterns_extra") or [])
         self.sample_from    = tk.StringVar(value=cfg.get("sample_from", "middle"))
         self.dark_title     = tk.BooleanVar(value=cfg.get("dark_title_bar", True))          # v0.9.1 (X6)
+        self.ui_language    = tk.StringVar(value=cfg.get("ui_language") if cfg.get("ui_language") in
+                                           UI_LANGUAGE_SETTINGS else "auto")                # v0.10.1 (UI1)
         self.check_updates  = tk.BooleanVar(value=cfg.get("check_updates", False))          # v0.9.1 (X11)
         self.sync_check_on_load = tk.BooleanVar(value=cfg.get("sync_check_on_load", True))  # v0.10.0 (S2)
         self._ffmpeg_path   = cfg.get("ffmpeg_path", "")                                     # v0.10.0 (S3)
@@ -3124,9 +3661,10 @@ class App(tk.Tk):
         self._skipped_version   = cfg.get("skipped_version", "")
         self._cols_user     = False      # v0.9.1 (X7): the user dragged a column edge for this file
         self.progress_var   = tk.DoubleVar(value=0)
-        self.status_text    = tk.StringVar(value="Open a subtitle to begin  (Ctrl+O, or drop a file on the window)")
+        self.status_text    = tk.StringVar(value=t_('init.open_a_subtitle_to_begin_ctrl'))
         self._catalog_status = tk.StringVar(value="")
-        self._names_count   = tk.StringVar(value="0 names")
+        self._names_count   = tk.StringVar(value=t_('init.0_names'))
+        self._names_status  = tk.StringVar(value="")          # v0.10.1 (LY1): last names action (load, detect…)
         self.is_translating = False
         self.cancel_flag    = False
         self.cost_ledger    = CostLedger()
@@ -3249,12 +3787,14 @@ class App(tk.Tk):
             "finish_message":    self.finish_message.get(),
             "output_format":     self.output_format.get(),
             "output_encoding":   self.output_enc.get(),
-            "ai_notice":         {"enabled": self.notice_on.get(), "text": self.notice_text.get(),
+            "rtl_output":        {"enabled": self.rtl_on.get(), "method": self.rtl_method.get()},     # RT1
+            "ai_notice":        {"enabled": self.notice_on.get(), "text": self.notice_text.get(),
                                   "seconds": self._int(self.notice_secs, 4, 2, 10)},
             "remove_ads":        self.remove_ads.get(),
             "ad_patterns_extra": self._ad_extra,
             "sample_from":       self.sample_from.get(),
             "dark_title_bar":    self.dark_title.get(),
+            "ui_language":       self.ui_language.get(),                                   # v0.10.1 (UI1)
             "check_updates":     self.check_updates.get(),
             "sync_check_on_load": self.sync_check_on_load.get(),
             "ffmpeg_path":       self._ffmpeg_path,
@@ -3262,11 +3802,19 @@ class App(tk.Tk):
             "skipped_version":   self._skipped_version,
             "recent_files":      self._recent,
             "window":            {"geometry": self.winfo_geometry(), "left_ratio": self._left_ratio,
-                                  "tab": self._current_tab_name()},
+                                  "tab": self._current_tab_name(), "layout": LAYOUT_ID},
         }
 
     def _on_close(self):
         save_config(self._settings_snapshot())
+        if getattr(self, "_file_drop", None) is not None:    # v0.10.1 (AF2): give the window its procedure back
+            self._file_drop.release()
+        if getattr(self, "_pl_after", None):     # v0.10.1 (PG1): cancel in Tcl (CLAUDE.md section 4)
+            try:
+                self.tk.call("after", "cancel", self._pl_after)
+            except tk.TclError:
+                pass
+            self._pl_after = None
         self.destroy()
 
     def _startup_refresh(self):
@@ -3274,16 +3822,11 @@ class App(tk.Tk):
             self._log(w, "warn")
         CONFIG_WARNINGS.clear()
         if isinstance(self._saved_glossary, str) and self._saved_glossary.strip():
-            self._log("The names list saved by v0.8.0 was not restored: names now belong to one subtitle "
-                      "and are restored when that file is loaded again.", "info")
-        if not self._dnd_ok:
-            self._log("Drag and drop is off: the tkinterdnd2 package is missing "
-                      "(python -m pip install tkinterdnd2). Use Open… instead.", "warn")
-        self._log(f"Models: {len(self.catalog.models)} ({self.catalog.models_source})  •  "
-                  f"Prices: {self.catalog.prices_source}"
-                  + ("  •  pricing.json override active" if self.catalog.override else ""), "info")
+            self._log(t_('startup_refresh.the_names_list_saved_by_v0'), "info")
+        self._log(t_('startup_refresh.models_p0_p1_prices_p2', p0=len(self.catalog.models), p1=source_ui(self.catalog.models_source), p2=source_ui(self.catalog.prices_source))
+                  + (t_('startup_refresh.pricing_json_override_active') if self.catalog.override else ""), "info")
         if self.catalog.override:
-            self._log(f"Price override file: {PRICING_OVERRIDE_PATH}", "info")
+            self._log(t_('startup_refresh.price_override_file_pricing_override_path', PRICING_OVERRIDE_PATH=PRICING_OVERRIDE_PATH), "info")
         if self.catalog.prices_stale() or (self.catalog.models_stale() and self._api_key.strip()):
             self._refresh_catalog(force=False)
         if self.check_updates.get() and self._last_update_check != datetime.now().strftime("%Y-%m-%d"):
@@ -3357,12 +3900,13 @@ class App(tk.Tk):
 
     def _build_ui(self):
         self._style()
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)          # v0.10.1 (PG1): toolbar 0 · progress line 1 · body 2 · status 3
         self.grid_columnconfigure(0, weight=1)
         self._build_toolbar()
+        self._build_progress_line()
         self._paned = tk.PanedWindow(self, orient="horizontal", bg=COLORS["border"], sashwidth=self.px(6),
                                      sashrelief="flat", bd=0, opaqueresize=True, sashcursor="sb_h_double_arrow")
-        self._paned.grid(row=1, column=0, sticky="nsew")
+        self._paned.grid(row=2, column=0, sticky="nsew")
         # v0.9.1 (X12): both sides have their own arrow cursor. Without it they inherit the divider's double arrow,
         # which Tk leaves set when the mouse leaves the divider quickly into a side.
         left = tk.Frame(self._paned, bg=COLORS["bg_card"], cursor="arrow")
@@ -3376,11 +3920,11 @@ class App(tk.Tk):
         self._paned.bind("<Configure>", self._on_paned_configure)
         self._paned.bind("<ButtonRelease-1>", self._on_sash_release)
         self._paned.bind("<Double-Button-1>", self._on_sash_double)
-        Tooltip(self._paned, "Drag the divider to make either side wider. Double-click it to reset.")
-        self._dnd_ok = False
-        for w in (self._drop_zone, self._source_card, self.tree):
-            self._dnd_ok = _try_enable_dnd(w, self._on_drop) or self._dnd_ok
+        Tooltip(self._paned, t_('ui.drag_the_divider_to_make_either'))
+        self._dnd_ok = False                     # v0.10.1 (AF2): set when the window exists (_enable_file_drop)
+        self._file_drop = None
         self._update_drop_text()
+        self.after(150, self._enable_file_drop)
 
     # TOOLBAR ─────────────────────────────────────────────────────────
     def _build_toolbar(self):
@@ -3404,12 +3948,12 @@ class App(tk.Tk):
         for w in brand_parts:                                    # v0.9.1 (X5): the logo opens About
             w.configure(cursor="hand2")
             w.bind("<Button-1>", lambda e: self._show_about())
-        Tooltip(brand_parts[-2], f"About {APP_NAME}")
-        b = self._flat_btn(bar, "Open…", self._browse, padx=12, pady=3, bg=C["bg_card"])
+        Tooltip(brand_parts[-2], t_('toolbar.about_app_name', APP_NAME=APP_NAME))
+        b = self._flat_btn(bar, t_('toolbar.open'), self._browse, padx=12, pady=3, bg=C["bg_card"])
         b.configure(highlightbackground=C["border"], highlightthickness=1)
         b.pack(side="left", pady=self.px(8))
-        Tooltip(b, "Open a subtitle: SRT, ASS/SSA, WebVTT, MicroDVD, SAMI, TTML  (Ctrl+O)")
-        self._recent_btn = tk.Menubutton(bar, text="Recent ▾", font=FONTS["small"], bg=C["bg_card"], fg=C["text"],
+        Tooltip(b, t_('toolbar.open_a_subtitle_srt_ass_ssa'))
+        self._recent_btn = tk.Menubutton(bar, text=t_('toolbar.recent'), font=FONTS["small"], bg=C["bg_card"], fg=C["text"],
                                          activebackground=C["border"], activeforeground=C["text_bright"],
                                          relief="flat", cursor="hand2", padx=12, pady=3, bd=0)
         self._recent_menu = tk.Menu(self._recent_btn, tearoff=False, bg=C["bg_input"], fg=C["text"],
@@ -3417,105 +3961,262 @@ class App(tk.Tk):
                                     postcommand=self._fill_recent_menu)
         self._recent_btn.configure(menu=self._recent_menu)
         self._recent_btn.pack(side="left", padx=(6, 0))
-        fv = self._flat_btn(bar, "From video…", self._from_video, padx=12, pady=3, bg=C["bg_card"])
+        fv = self._flat_btn(bar, t_('toolbar.sub_from_video'), self._from_video, padx=12, pady=3, bg=C["bg_card"])
         fv.pack(side="left", padx=(6, 0))
-        Tooltip(fv, "Take a subtitle that is inside a video (MKV, MP4…): translate it, sync to it or save it")
+        Tooltip(fv, t_('toolbar.take_a_subtitle_that_is_inside'))
         # v0.9.1 (X5): Help ▾ menu (Help, engines, updates, About), like Recent ▾
-        help_btn = tk.Menubutton(bar, text="?  Help ▾", font=FONTS["small"], bg=C["bg_card"], fg=C["text"],
+        help_btn = tk.Menubutton(bar, text=t_('toolbar.help'), font=FONTS["small"], bg=C["bg_card"], fg=C["text"],
                                  activebackground=C["border"], activeforeground=C["text_bright"],
                                  relief="flat", cursor="hand2", padx=12, pady=3, bd=0)
         hm = tk.Menu(help_btn, tearoff=False, bg=C["bg_input"], fg=C["text"], activebackground=C["select"],
                      activeforeground=C["text_bright"])
-        hm.add_command(label="Help", accelerator="F1", command=self._show_help)
-        hm.add_command(label="Translation engines", command=self._show_engine_help)
-        hm.add_command(label="Check for updates…", command=lambda: self._check_for_updates(manual=True))
+        hm.add_command(label=t_('toolbar.help_2'), accelerator="F1", command=self._show_help)
+        hm.add_command(label=t_('toolbar.translation_engines'), command=self._show_engine_help)
+        hm.add_command(label=t_('toolbar.check_for_updates'), command=lambda: self._check_for_updates(manual=True))
         hm.add_separator()
-        hm.add_command(label=f"About {APP_NAME}", command=self._show_about)
+        hm.add_command(label=t_('toolbar.about_app_name', APP_NAME=APP_NAME), command=self._show_about)
         help_btn.configure(menu=hm)
         help_btn.pack(side="right", padx=(4, 12))
         self._help_menu = hm
-        s = self._flat_btn(bar, "⚙  Settings", self._show_settings, bg=C["bg_card"], padx=12, pady=3)
+        s = self._flat_btn(bar, t_('toolbar.settings'), self._show_settings, bg=C["bg_card"], padx=12, pady=3)
         s.pack(side="right")
-        Tooltip(s, "API key, prices, output format and encoding, AI notice, repair rules")
+        Tooltip(s, t_('toolbar.api_key_prices_output_format_and'))
 
     # LEFT COLUMN ─────────────────────────────────────────────────────
     def _build_left(self, parent):
         C = COLORS
-        self._build_action_card(parent)          # bottom first, so it is always visible
         col = tk.Frame(parent, bg=C["bg_card"])
         col.pack(side="top", fill="both", expand=True, padx=self.px(16), pady=(self.px(14), 0))
         self._left_col = col
-        gap = self.px(14)
 
-        # SOURCE
+        # SUBTITLE (v0.10.1 · LY1: the subtitle, its numbers, its status and linked files; nothing about translation)
         card = tk.Frame(col, bg=C["bg_card"])
-        card.pack(fill="x", expand=True, anchor="n")       # cards share the spare height evenly
+        card.pack(fill="both", expand=True, anchor="n")
         self._source_card = card
-        self._heading(card, "SOURCE").pack(fill="x", pady=(0, 6))
-        self.file_label = tk.Label(card, text="No subtitle loaded", font=FONTS["body"], fg=C["text_dim"],
+        self._heading(card, t_('left.subtitle')).pack(fill="x", pady=(0, 6))
+        self.file_label = tk.Label(card, text=t_('left.no_subtitle_loaded'), font=FONTS["body"], fg=C["text_dim"],
                                    bg=C["bg_input"], anchor="w", padx=10, pady=6, cursor="hand2",
                                    highlightbackground=C["border"], highlightthickness=1)
         self.file_label.pack(fill="x")
         self.file_label.bind("<Button-1>", lambda e: self._browse())
         self.file_label.bind("<Configure>", lambda e: self._update_file_label())
-        self._file_tip = Tooltip(self.file_label, "Click to open a subtitle, or drop one on the window")
+        self._file_tip = Tooltip(self.file_label, t_('left.click_to_open_a_subtitle_or'))
         self._chips = tk.Frame(card, bg=C["bg_card"])
         self._chips.pack(fill="x", pady=(8, 0))
-        self._hint = tk.Label(card, text="Open a subtitle (SRT, ASS, VTT, SUB…) with Open… or Ctrl+O.",
+        self._chips.bind("<Configure>", self._flow_chips)
+        self._hint = tk.Label(card, text=t_('left.open_a_subtitle_srt_ass_vtt'),
                               font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left")
-        self._hint.pack(fill="x", pady=(6, 0))
+        # (v0.10.1 · LY1: not shown any more; the empty-state box below says it)
 
-        def stat_row(label):
-            r = tk.Frame(card, bg=C["bg_card"])
-            tk.Label(r, text=label, width=8, anchor="w", font=FONTS["tiny"], fg=C["text_dim"],
+        # empty state: what the app needs, the recent files and what it can do
+        empty = tk.Frame(card, bg=C["bg_card"])
+        self._left_empty = empty
+        box = tk.Frame(empty, bg=C["bg_card"], highlightbackground=C["drop_border"], highlightthickness=2)
+        box.pack(fill="x", pady=(10, 0))
+        tk.Label(box, text=t_('left.open_a_subtitle_or_a_video'), font=FONTS["heading"], fg=C["text_bright"],
+                 bg=C["bg_card"]).pack(pady=(14, 2))
+        tk.Label(box, text=t_('left.drop_it_here_or'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack()
+        brow = tk.Frame(box, bg=C["bg_card"])
+        brow.pack(pady=(8, 8))
+        self._flat_btn(brow, t_('toolbar.open'), self._browse, primary=True, bg=C["accent"], pady=4).pack(side="left")
+        self._flat_btn(brow, t_('toolbar.sub_from_video'), self._from_video, pady=4).pack(side="left", padx=(6, 0))
+        self._left_formats = tk.Label(box, text=t_('left.srt_ass_ssa_webvtt_microdvd_sami'), font=FONTS["tiny"], fg=C["text_dim"],
+                                      bg=C["bg_card"], justify="center", wraplength=self.px(250))
+        self._left_formats.pack(padx=8, pady=(0, 12))
+        self._heading(empty, t_('left.recent')).pack(fill="x", pady=(14, 4))
+        self._left_recent = tk.Frame(empty, bg=C["bg_card"])
+        self._left_recent.pack(fill="x")
+        self._heading(empty, t_('left.what_srt_studio_does')).pack(fill="x", pady=(14, 4))
+        for icon, name, what in (("⏱", t_('left.sync_2'), t_('left.to_another_subtitle_to_the_video')),
+                                 ("文", t_('left.translate_2'), t_('left.with_claude_or_mymemory')),
+                                 ("✚", t_('left.fix_2'), t_('left.ad_lines_broken_blocks_overlaps')),
+                                 ("⇄", t_('left.convert_extract'), t_('left.between_subtitle_formats_or_out_of'))):
+            r = tk.Frame(empty, bg=C["bg_card"])
+            r.pack(fill="x", pady=2)
+            tk.Label(r, text=icon, width=2, font=FONTS["small"], fg=C["text_dim"], bg=C["bg_card"]).pack(
+                side="left", anchor="n")
+            tk.Label(r, text=f"{name}  ·  {what}", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
+                     justify="left", wraplength=self.px(250)).pack(side="left", fill="x", expand=True)
+
+        # loaded state
+        loaded = tk.Frame(card, bg=C["bg_card"])
+        self._left_loaded = loaded
+        self._heading(loaded, t_('left.at_a_glance')).pack(fill="x", pady=(14, 6))
+        grid = tk.Frame(loaded, bg=C["bg_card"])
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1, uniform="tile")
+        grid.columnconfigure(1, weight=1, uniform="tile")
+        self._stat_tiles = {}
+        for i, (key, label, tip) in enumerate(STAT_TILES):
+            tile = tk.Frame(grid, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
+            tile.grid(row=i // 2, column=i % 2, sticky="nsew", padx=(0, 3) if i % 2 == 0 else (3, 0), pady=3)
+            tk.Label(tile, text=label, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"], anchor="w").pack(
+                fill="x", padx=8, pady=(4, 0))
+            v = tk.Label(tile, text="—", font=FONTS["mono"], fg=C["text"], bg=C["bg_input"], anchor="w")
+            v.pack(fill="x", padx=8, pady=(0, 4))
+            self._stat_tiles[key] = v
+            Tooltip(tile, tip)
+
+        self._heading(loaded, t_('left.status')).pack(fill="x", pady=(14, 4))
+
+        def stat_row(label, parent=loaded):
+            r = tk.Frame(parent, bg=C["bg_card"])
+            r.pack(fill="x", pady=(2, 0))
+            tk.Label(r, text=label, width=12, anchor="w", font=FONTS["tiny"], fg=C["text_dim"],
                      bg=C["bg_card"]).pack(side="left")
             return r
-        self._sync_row = stat_row("Sync")             # v0.10.0 (S1)
-        self._sync_row_chip = self._chip(self._sync_row, "not checked")
+        self._sync_row = stat_row(t_('stat.sync_state'))             # v0.10.0 (S1); the state, not the verb
+        self._sync_row_chip = self._chip(self._sync_row, t_('sync_row.not_checked'))
+        self._sync_row_link = self._link(self._sync_row, t_('left.sync'), self._open_sync_tab)
+        self._sync_row_link.pack(side="right")       # UI1: the link first, so a long chip is cut, never the link
         self._sync_row_chip.pack(side="left")
-        self._sync_row_link = self._link(self._sync_row, "Sync…", self._open_sync_tab)
-        self._sync_row_link.pack(side="right")
-        Tooltip(self._sync_row, "Timing of the subtitle: check it against another subtitle or the video, or fix\n"
-                                "it by hand (Shift, Frame rate, Two points) on the Sync tab.")
-        self._repair_row = stat_row("Repair")
+        Tooltip(self._sync_row, t_('left.timing_of_the_subtitle_check_it'))
+        self._repair_row = stat_row(t_('stat.source_check'))     # UI1: a short label (12 characters wide)
         self._repair_chip = self._chip(self._repair_row)
-        self._repair_chip.pack(side="left")
         self._repair_note = tk.Label(self._repair_row, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"])
+        self._repair_link = self._link(self._repair_row, t_('left.fix'), lambda: self.notebook.select(self.TAB_FIX))
+        self._repair_link.pack(side="right")         # UI1: the link first (see the sync row)
+        self._repair_chip.pack(side="left")
         self._repair_note.pack(side="left", padx=(6, 0))
-        self._repair_link = self._link(self._repair_row, "Review…", self._show_repair)
-        self._repair_link.pack(side="right")
-        self._ctx_row = stat_row("Context")
-        self._ctx_label = tk.Label(self._ctx_row, text="none", font=FONTS["tiny"], fg=C["text_dim"],
+        self._tr_row = stat_row(t_('stat.translation'))
+        self._tr_row_label = tk.Label(self._tr_row, text=t_('left.none_yet'), font=FONTS["tiny"], fg=C["text_dim"],
+                                      bg=C["bg_card"], anchor="w")
+        self._tr_row_label.pack(side="left", fill="x", expand=True)
+        self._link(self._tr_row, t_('left.translate'), lambda: self.notebook.select(self.TAB_TRANSLATE)).pack(side="right")
+
+        self._heading(loaded, t_('left.linked_files')).pack(fill="x", pady=(14, 4))
+        self._video_row = stat_row(t_('stat.video'))
+        self._video_row_label = tk.Label(self._video_row, text=t_('left.none'), font=FONTS["tiny"], fg=C["text_dim"],
+                                         bg=C["bg_card"], anchor="w")
+        self._video_row_label.pack(side="left", fill="x", expand=True)
+        self._video_row_link = self._link(self._video_row, t_('left.add'), self._choose_video_link)
+        self._video_row_link.pack(side="right")
+        Tooltip(self._video_row, t_('left.the_video_this_subtitle_belongs_to'))
+        self._ref_row = stat_row(t_('stat.reference'))
+        self._ref_row_label = tk.Label(self._ref_row, text=t_('left.none'), font=FONTS["tiny"], fg=C["text_dim"],
+                                       bg=C["bg_card"], anchor="w")
+        self._ref_row_label.pack(side="left", fill="x", expand=True)
+        self._ref_row_link = self._link(self._ref_row, t_('left.add'), self._choose_reference)
+        self._ref_row_link.pack(side="right")
+        Tooltip(self._ref_row, t_('left.a_subtitle_of_the_same_film'))
+        self._ctx_row = stat_row(t_('stat.context'))
+        self._ctx_label = tk.Label(self._ctx_row, text=t_('left.none'), font=FONTS["tiny"], fg=C["text_dim"],
                                    bg=C["bg_card"], anchor="w")
         self._ctx_label.pack(side="left", fill="x", expand=True)
-        self._ctx_link = self._link(self._ctx_row, "+ add", self._ctx_action)
+        self._ctx_link = self._link(self._ctx_row, t_('left.add'), self._ctx_action)
         self._ctx_link.pack(side="right")
-        Tooltip(self._ctx_row, "Optional, Claude only: the same film in another language. Only the lines\n"
-                               "around each batch (by time) are sent, so the extra cost is small.")
+        Tooltip(self._ctx_row, t_('left.optional_claude_only_the_same_film'))
+        self._left_empty.pack(fill="x")
+
+    def _flow_chips(self, event=None):
+        """v0.10.1 (LY1): the file chips wrap onto a second row instead of being cut off in a narrow column."""
+        width = self._chips.winfo_width()
+        if width <= 1:
+            width = self.px(DEFAULT_LEFT_PX - 32)
+        if event is not None and width == getattr(self, "_chips_width", None):
+            return
+        self._chips_width = width
+        # creation order (winfo_children follows the stacking order, which lift() below changes)
+        chips = [w for w in getattr(self, "_chip_widgets", []) if w.winfo_exists()]
+        for r in getattr(self, "_chip_rows", []):
+            r.destroy()
+        rows, cur, x = [], None, 0
+        for w in chips:
+            need = w.winfo_reqwidth() + self.px(6)
+            if cur is None or (x and x + need > width):
+                cur = tk.Frame(self._chips, bg=COLORS["bg_card"])
+                cur._chip_row = True
+                cur.pack(fill="x", pady=(0, 4))
+                rows.append(cur)
+                x = 0
+            w.pack(in_=cur, side="left", padx=(0, 6))
+            w.lift(cur)
+            x += need
+        self._chip_rows = rows
+
+    def _show_left_state(self, loaded: bool):
+        if loaded:
+            self._left_empty.pack_forget()
+            self._left_loaded.pack(fill="x")
+        else:
+            self._left_loaded.pack_forget()
+            self._left_empty.pack(fill="x")
+
+    def _choose_video_link(self):
+        start = Path(self._video_path or self.input_path or ".").parent
+        path = filedialog.askopenfilename(title=t_('choose_video_link.the_video_of_this_subtitle'), initialdir=str(start),
+                                          filetypes=[(t_('choose_video_link.videos'), " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)),
+                                                     (t_('tables.all_files'), "*.*")])
+        if path:
+            self._set_video(path)
+            self._update_linked()
+
+    def _update_stats(self):
+        """Fill the AT A GLANCE tiles from the loaded blocks (v0.10.1 · LY1)."""
+        if not getattr(self, "_stat_tiles", None):
+            return
+        s = subtitle_stats(self.source_blocks)
+        for key, text in stats_display(s).items():
+            lbl = self._stat_tiles.get(key)
+            if lbl is not None:
+                lbl.configure(text=text, fg=COLORS["warning"] if key == "too_fast" and s["too_fast"] else COLORS["text"])
+
+    def _update_linked(self):
+        if not hasattr(self, "_video_row_label"):
+            return
+        C = COLORS
+        vid = getattr(self, "_video_path", "") or ((self._origin or {}).get("video") or "")
+        ref = getattr(self, "_ref_path", "")
+        for lbl, link, path, name in ((self._video_row_label, self._video_row_link, vid, Path(vid).name if vid else ""),
+                                      (self._ref_row_label, self._ref_row_link, ref,
+                                       self._ref_name(ref) if ref else "")):
+            lbl.configure(text=middle_ellipsis(name, 26) if path else t_('left.none'), fg=C["text"] if path else C["text_dim"])
+            link.configure(text=t_('linked.change') if path else t_('left.add'))
+
+    def _update_translation_row(self):
+        if not hasattr(self, "_tr_row_label"):
+            return
+        C = COLORS
+        n = len(self._tr_lines)
+        if n and self.translated_blocks:
+            text = f"{n:,} of {len(self.source_blocks):,} blocks"
+        elif n:
+            text = f"sample: {n} blocks"
+        else:
+            text = t_('left.none_yet')
+        self._tr_row_label.configure(text=text, fg=C["text"] if n else C["text_dim"])
+
+    def _build_translate_panel(self, parent):
+        """v0.10.1 (LY1): the Translate tab's side panel: languages, engine, options, names, cost, Start, Sample
+        (everything the left column held before)."""
+        C = COLORS
+        self._build_action_card(parent)          # bottom first, so it is always visible
+        col = tk.Frame(parent, bg=C["bg_card"])
+        col.pack(side="top", fill="both", expand=True, padx=self.px(14), pady=(self.px(12), 0))
+        self._tr_col = col
+        gap = self.px(12)
 
         # LANGUAGES
         card = tk.Frame(col, bg=C["bg_card"])
-        card.pack(fill="x", pady=(gap, 0), expand=True, anchor="n")
-        self._heading(card, "LANGUAGES").pack(fill="x", pady=(0, 6))
-        row = tk.Frame(card, bg=C["bg_card"])
+        card.pack(fill="x", pady=(gap, 0), anchor="n")
+        self._heading(card, t_('translate_panel.languages')).pack(fill="x", pady=(0, 6))
+        row = tk.Frame(card, bg=C["bg_card"])          # v0.10.1 (LY1): source on its own row, target + swap below
         row.pack(fill="x")
         row.columnconfigure(0, weight=1)
-        row.columnconfigure(2, weight=1)
         self._src_combo, self._src_codes, self._src_combo_var = self._make_dropdown(row, self.source_lang)
-        self._src_combo.grid(row=0, column=0, sticky="ew")
-        swap = self._flat_btn(row, "⇄", self._swap_languages, font=FONTS["body"], padx=8, pady=1)
-        swap.grid(row=0, column=1, padx=6)
-        Tooltip(swap, "Swap source and target language")
+        self._src_combo.grid(row=0, column=0, columnspan=2, sticky="ew")
         self._tgt_combo, self._tgt_codes, self._tgt_combo_var = self._make_dropdown(row, self.target_lang)
-        self._tgt_combo.grid(row=0, column=2, sticky="ew")
-        Tooltip(self._src_combo, "Language of the subtitle, detected from the file (by alphabet, then by\n"
-                                 "common words). If it says 'not detected', pick it here.")
-        Tooltip(self._tgt_combo, "Language to translate into. Remembered between sessions.")
+        self._tgt_combo.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        swap = self._flat_btn(row, "⇅", self._swap_languages, font=FONTS["body"], padx=8, pady=1)
+        swap.grid(row=1, column=1, padx=(6, 0), pady=(6, 0), sticky="ns")
+        Tooltip(swap, t_('translate_panel.swap_source_and_target_language'))
+        Tooltip(self._src_combo, t_('translate_panel.language_of_the_subtitle_detected_from'))
+        Tooltip(self._tgt_combo, t_('translate_panel.language_to_translate_into_remembered_between'))
 
         # ENGINE
         card = tk.Frame(col, bg=C["bg_card"])
-        card.pack(fill="x", pady=(gap, 0), expand=True, anchor="n")
-        self._heading(card, "ENGINE", lambda fr: self._link(fr, "? which one", self._show_engine_help)).pack(
+        card.pack(fill="x", pady=(gap, 0), anchor="n")
+        self._heading(card, t_('translate_panel.engine'), lambda fr: self._link(fr, t_('translate_panel.which_one'), self._show_engine_help)).pack(
             fill="x", pady=(0, 6))
 
         def labelled(text):
@@ -3524,7 +4225,7 @@ class App(tk.Tk):
             tk.Label(r, text=text, width=8, anchor="w", font=FONTS["tiny"], fg=C["text_dim"],
                      bg=C["bg_card"]).pack(side="left")
             return r
-        r = labelled("Provider")
+        r = labelled(t_('translate_panel.provider'))
         self._engine_var = tk.StringVar(value=dict(ENGINES).get(self.engine.get(), ENGINES[0][1]))
         self._engine_combo = ttk.Combobox(r, textvariable=self._engine_var, values=[l for _, l in ENGINES],
                                           state="readonly", style="Lang.TCombobox", font=FONTS["small"])
@@ -3532,9 +4233,8 @@ class App(tk.Tk):
         self._engine_combo.bind("<<ComboboxSelected>>",
                                 lambda e: self.engine.set(ENGINES[self._engine_combo.current()][0]))
         _no_wheel(self._engine_combo)
-        Tooltip(self._engine_combo, "Claude: best quality, needs your API key (Settings).\n"
-                                    "MyMemory: free, literal, no key, limited daily volume.")
-        r = labelled("Model")
+        Tooltip(self._engine_combo, t_('translate_panel.claude_best_quality_needs_your_api'))
+        r = labelled(t_('translate_panel.model'))
         self._model_combo_var = tk.StringVar()
         self._model_combo = ttk.Combobox(r, textvariable=self._model_combo_var, state="readonly",
                                          style="Lang.TCombobox", font=FONTS["small"])
@@ -3545,13 +4245,13 @@ class App(tk.Tk):
                                                  font=FONTS["small"], padx=8, pady=1)
         self._model_refresh_btn.pack(side="right", padx=(6, 0))
         self._model_tip = Tooltip(self._model_combo, "")
-        Tooltip(self._model_refresh_btn, "Re-read the model list from the API and the prices from anthropic.com")
+        Tooltip(self._model_refresh_btn, t_('translate_panel.re_read_the_model_list_from'))
         self._fill_model_combo()
 
         # OPTIONS
         card = tk.Frame(col, bg=C["bg_card"])
-        card.pack(fill="x", pady=(gap, 0), expand=True, anchor="n")
-        self._heading(card, "OPTIONS", lambda fr: self._link(fr, "Edit…", self._show_options)).pack(
+        card.pack(fill="x", pady=(gap, 0), anchor="n")
+        self._heading(card, t_('translate_panel.options'), lambda fr: self._link(fr, t_('translate_panel.edit'), self._show_options)).pack(
             fill="x", pady=(0, 4))
         self._opt_summary = tk.Label(card, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"],
                                      anchor="w", justify="left")
@@ -3561,6 +4261,20 @@ class App(tk.Tk):
         self._out_line.pack(fill="x", pady=(2, 0))
         card.bind("<Configure>", lambda e: self._wrap_left_labels(e.width))
 
+        # NAMES (v0.10.1 · LY1: a line here and the list window replace the Names tab)
+        card = tk.Frame(col, bg=C["bg_card"])
+        card.pack(fill="x", pady=(gap, 0), anchor="n")
+        self._heading(card, t_('translate_panel.names'), lambda fr: self._link(fr, t_('translate_panel.edit_list'), self._show_names_window)).pack(
+            fill="x", pady=(0, 4))
+        r = tk.Frame(card, bg=C["bg_card"])
+        r.pack(fill="x")
+        self._names_line = tk.Label(r, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w")
+        self._names_line.pack(side="left", fill="x", expand=True)
+        self._detect_link = self._link(r, t_('translate_panel.detect'), self._auto_detect_names)
+        self._detect_link.pack(side="right")
+        Tooltip(self._detect_link, t_('translate_panel.ask_the_cheapest_claude_model_to'))
+        Tooltip(self._names_line, t_('translate_panel.names_that_are_never_translated_people'))
+
     def _wrap_left_labels(self, width):
         for w in (self._opt_summary, self._out_line, self._hint, self._cost_detail):
             try:
@@ -3569,8 +4283,10 @@ class App(tk.Tk):
                 pass
 
     def _make_dropdown(self, parent, textvariable):
-        values = [label for _, label, _ in LANGUAGES]      # Windows shows flag emoji as two letters: left out
-        codes  = [code for code, _, _ in LANGUAGES]
+        # Windows shows flag emoji as two letters: left out. UI1: names in the interface language, in its order
+        pairs = sorted(((lang_ui(code), code) for code, _, _ in LANGUAGES), key=lambda p: _sort_key(p[0]))
+        values = [label for label, _ in pairs]
+        codes  = [code for _, code in pairs]
         try:
             cur_idx = codes.index(textvariable.get())
         except ValueError:
@@ -3610,46 +4326,44 @@ class App(tk.Tk):
         tk.Frame(bar, bg=C["border"], height=1).pack(fill="x")
         inner = tk.Frame(bar, bg=C["key_bg"])
         inner.pack(fill="x", padx=self.px(16), pady=(self.px(10), self.px(14)))
-        top = tk.Frame(inner, bg=C["key_bg"])
+        top = tk.Frame(inner, bg=C["key_bg"])          # v0.10.1 (LY1): label and "exact" on one row, the amount below
         top.pack(fill="x")
-        tk.Label(top, text="Estimated cost", font=FONTS["tiny"], fg=C["text_dim"], bg=C["key_bg"]).pack(side="left")
-        self._cost_main = tk.Label(top, text="—", font=("Consolas", 15, "bold"), fg=C["text_dim"], bg=C["key_bg"])
-        self._cost_main.pack(side="left", padx=(10, 0))
-        self._cost_method = tk.Label(top, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["key_bg"])
-        self._cost_method.pack(side="left", padx=8)
-        exact = self._link(top, "↻ exact", lambda: self._refresh_cost(exact=True), bg=C["key_bg"])
+        tk.Label(top, text=t_('action_card.estimated_cost'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["key_bg"]).pack(side="left")
+        exact = self._link(top, t_('action_card.exact'), lambda: self._refresh_cost(exact=True), bg=C["key_bg"])
         exact.pack(side="right")
-        Tooltip(exact, "Count the real input tokens with the free count_tokens endpoint (needs the API key)")
+        amt = tk.Frame(inner, bg=C["key_bg"])
+        amt.pack(fill="x")
+        self._cost_main = tk.Label(amt, text="—", font=(MONO, 15, "bold"), fg=C["text_dim"], bg=C["key_bg"])
+        self._cost_main.pack(side="left")
+        self._cost_method = tk.Label(amt, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["key_bg"])
+        self._cost_method.pack(side="left", padx=8)
+        Tooltip(exact, t_('action_card.count_the_real_input_tokens_with'))
         self._cost_detail = tk.Label(inner, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["key_bg"],
                                      anchor="w", justify="left")
         self._cost_detail.pack(fill="x", pady=(2, 8))
-        self.start_btn = tk.Button(inner, text="▶  Start translation", font=FONTS["heading"],
+        self.start_btn = tk.Button(inner, text=t_('action_card.start_translation'), font=FONTS["heading"],
                                    bg=C["btn_primary"], fg="#ffffff", relief="flat", bd=0,
                                    activebackground=C["btn_hover"], activeforeground="#ffffff",
                                    disabledforeground="#6f9a7a", cursor="hand2", pady=self.px(8),
                                    command=lambda: self._start(sample=False))
         self.start_btn.pack(fill="x")
-        Tooltip(self.start_btn, "Translate the whole subtitle  (Ctrl+Enter)")
+        Tooltip(self.start_btn, t_('action_card.translate_the_whole_subtitle_ctrl_enter'))
         row = tk.Frame(inner, bg=C["key_bg"])
         row.pack(fill="x", pady=(8, 0))
-        row.columnconfigure(0, weight=1)
-        row.columnconfigure(2, weight=1)
-        self.sample_btn = self._flat_btn(row, f"◐  Sample ({SAMPLE_BLOCKS})", lambda: self._start(sample=True), pady=5)
-        self.sample_btn.grid(row=0, column=0, sticky="ew")
-        self._sample_where = ttk.Combobox(row, values=["from the middle", "from the start"], state="readonly",
-                                          width=self._combo_chars(["from the middle", "from the start"],
+        row.columnconfigure(0, weight=1, uniform="sample")      # v0.10.1 (LY1): two equal halves, no Cancel
+        row.columnconfigure(1, weight=1, uniform="sample")
+        self.sample_btn = self._flat_btn(row, t_('action_card.sample_sample_blocks', SAMPLE_BLOCKS=SAMPLE_BLOCKS), lambda: self._start(sample=True), pady=5)
+        self.sample_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self._sample_where = ttk.Combobox(row, values=[t_('action_card.from_the_middle'), t_('action_card.from_the_start')], state="readonly",
+                                          width=self._combo_chars([t_('action_card.from_the_middle'), t_('action_card.from_the_start')],
                                                                   FONTS["tiny"]),
                                           style="Lang.TCombobox", font=FONTS["tiny"])
         self._sample_where.current(0 if self.sample_from.get() == "middle" else 1)
         self._sample_where.bind("<<ComboboxSelected>>", lambda e: self.sample_from.set(
             "middle" if self._sample_where.current() == 0 else "start"))
-        self._sample_where.grid(row=0, column=1, padx=6, sticky="ns")
+        self._sample_where.grid(row=0, column=1, padx=(3, 0), sticky="nsew")
         _no_wheel(self._sample_where)
-        Tooltip(self.sample_btn, f"Translate {SAMPLE_BLOCKS} blocks only, show them in the table with the real\n"
-                                 "cost, save nothing. 'From the middle' picks the busiest dialogue after the\n"
-                                 "opening (credits and music are usually at the start).")
-        self.cancel_btn = self._flat_btn(row, "✕  Cancel", self._cancel, pady=5)
-        self.cancel_btn.grid(row=0, column=2, sticky="ew")
+        Tooltip(self.sample_btn, t_('action_card.translate_sample_blocks_blocks_only_show', SAMPLE_BLOCKS=SAMPLE_BLOCKS))
         self._set_cancel_state(False)
 
     def _combo_chars(self, values, font) -> int:
@@ -3664,10 +4378,17 @@ class App(tk.Tk):
             return 18
 
     def _set_cancel_state(self, active: bool):
+        """v0.10.1 (LY1): no separate Cancel button: during a run (or a Sample) Start becomes ■ Stop."""
         C = COLORS
-        self.cancel_btn.configure(state="normal" if active else "disabled",
-                                  bg=C["chip_bad_bg"] if active else C["key_bg"],
-                                  fg=C["error"] if active else C["text_dim"])
+        if active:
+            self.start_btn.configure(text=t_('set_cancel_state.stop'), command=self._cancel, state="normal",
+                                     bg=C["chip_bad_bg"], fg=C["error"], activebackground=C["chip_bad_bg"],
+                                     activeforeground=C["error"])
+        else:
+            self.start_btn.configure(text=t_('action_card.start_translation'), command=lambda: self._start(sample=False),
+                                     bg=C["btn_primary"], fg="#ffffff", activebackground=C["btn_hover"],
+                                     activeforeground="#ffffff")
+        self.after_idle(lambda: (self._update_overview(), self._update_fix_tab()))
 
     # RIGHT SIDE ──────────────────────────────────────────────────────
     def _build_right(self, parent):
@@ -3675,30 +4396,783 @@ class App(tk.Tk):
         nb = ttk.Notebook(parent, style="T.TNotebook")
         nb.pack(fill="both", expand=True)
         self.notebook = nb
-        self.TAB_SUBS, self.TAB_NAMES, self.TAB_SYNC, self.TAB_LOG = 0, 1, 2, 3
+        # v0.10.1 (LY1): one tab per service. The Subtitles table is one widget shown in Overview and Translate.
+        (self.TAB_OVERVIEW, self.TAB_TRANSLATE, self.TAB_SYNC, self.TAB_FIX, self.TAB_CONVERT,
+         self.TAB_LOG) = range(6)
+        self.TAB_SUBS = self.TAB_OVERVIEW                          # the tab that shows the table first
         self.TAB_COMPARE = self.TAB_PREVIEW = self.TAB_SUBS        # names used before v0.9.0
+        self.TAB_NAMES = self.TAB_TRANSLATE                        # the Names tab became a part of Translate
 
-        t1 = tk.Frame(nb, bg=C["bg_card"])
-        nb.add(t1, text="  Subtitles  ")
-        self._build_subtitles_tab(t1)
-        t2 = tk.Frame(nb, bg=C["bg_card"])
-        nb.add(t2, text="  Names  ")
-        self._build_names_tab(t2)
+        ov = tk.Frame(nb, bg=C["bg_card"])
+        nb.add(ov, text=t_('right.overview'))
+        self._ov_band = tk.Frame(ov, bg=C["bg_card"])
+        self._ov_band.pack(fill="x")
+        self._build_overview_cards(self._ov_band)
+        self._ov_host = tk.Frame(ov, bg=C["bg_card"])
+        self._ov_host.pack(fill="both", expand=True)
+
+        tr = tk.Frame(nb, bg=C["bg_card"])
+        nb.add(tr, text=t_('right.translate'))
+        side = tk.Frame(tr, bg=C["bg_card"], width=self.px(300))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Frame(tr, bg=C["border"], width=1).pack(side="left", fill="y")
+        self._tr_side = side
+        self._build_translate_panel(side)
+        self._tr_host = tk.Frame(tr, bg=C["bg_card"])
+        self._tr_host.pack(side="left", fill="both", expand=True)
+
         ts = tk.Frame(nb, bg=C["bg_card"])
-        nb.add(ts, text="  Sync  ")
+        nb.add(ts, text=t_('right.sync'))
         self._build_sync_tab(ts)
+        tf = tk.Frame(nb, bg=C["bg_card"])
+        nb.add(tf, text=t_('right.fix'))
+        self._build_fix_tab(tf)
+        tc = tk.Frame(nb, bg=C["bg_card"])
+        nb.add(tc, text=t_('right.convert_extract'))
+        self._build_convert_tab(tc)
         t3 = tk.Frame(nb, bg=C["bg_card"])
-        nb.add(t3, text="  Log  ")
+        nb.add(t3, text=t_('right.log'))
         self._build_log_tab(t3)
+
+        # the shared table: a child of the notebook, so it can be packed into any tab (made last: on top)
+        self._subs_frame = tk.Frame(nb, bg=C["bg_card"])
+        self._build_subtitles_tab(self._subs_frame)
+        nb.bind("<<NotebookTabChanged>>", lambda e: (self._place_table(), self._on_tab_changed_activity(),
+                                                     self._tab_index() == self.TAB_CONVERT and self._cv_refresh()),
+                add="+")
+        self._update_tab_dots()                  # v0.10.1 (PG1): a blank dot on every tab, so widths never jump
         tab = (self._cfg.get("window") or {}).get("tab") if isinstance(self._cfg.get("window"), dict) else None
-        if tab in ("names", "sync", "log"):
-            nb.select({"names": 1, "sync": 2, "log": 3}[tab])
+        if tab in TAB_NAMES_LY1:
+            nb.select(TAB_NAMES_LY1.index(tab))
+        elif tab == "names":
+            nb.select(self.TAB_TRANSLATE)
+        self._place_table()
+
+    # OVERVIEW CARDS (v0.10.1 · LY1) ──────────────────────────────────
+    def _build_overview_cards(self, band):
+        """Four cards with the same rows (name; state chip; two-line note ending in a link; one full-width button),
+        so the buttons line up at any width (the button rule)."""
+        C = COLORS
+        self._ov_cards = {}
+        self._ov_grid = tk.Frame(band, bg=C["bg_card"])
+        for i in range(4):
+            self._ov_grid.columnconfigure(i, weight=1, uniform="ovcard")
+        for i, (key, title, link, tab) in enumerate((("sync", t_('overview_cards.sync'), t_('overview_cards.sync_2'), "TAB_SYNC"),
+                                                     ("fix", t_('overview_cards.fix'), t_('overview_cards.review'), "TAB_FIX"),
+                                                     ("translate", t_('overview_cards.translate'), t_('overview_cards.options'), "TAB_TRANSLATE"),
+                                                     ("convert", t_('overview_cards.convert_extract'), t_('overview_cards.open'), "TAB_CONVERT"))):
+            card = tk.Frame(self._ov_grid, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=0, column=i, sticky="nsew", padx=self.px(3))      # same gap on both sides: equal cards
+            tk.Label(card, text=title, font=FONTS["heading"], fg=C["text_bright"], bg=C["bg_input"],
+                     anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+            chip_row = tk.Frame(card, bg=C["bg_input"])
+            chip_row.pack(fill="x", padx=10)
+            chip = self._chip(chip_row, " ")
+            chip.configure(bg=C["bg_card"])
+            chip.pack(side="left")
+            note = tk.Label(card, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"], anchor="nw",
+                            justify="left", height=2, width=1)   # width=1: the note never widens the card
+            note.pack(fill="x", padx=10, pady=(4, 0))
+            lk = self._link(card, link, lambda t=tab: self.notebook.select(getattr(self, t)), bg=C["bg_input"])
+            lk.pack(anchor="w", padx=10)
+            btn = self._flat_btn(card, " ", None, pady=5)
+            btn.pack(fill="x", padx=10, pady=(6, 10))
+            def wrap(e, n=note):                  # UI1: set only on a change (a resize loop froze the PT window)
+                w = max(60, e.width - self.px(24))
+                if round(n.winfo_fpixels(n.cget("wraplength"))) != w:     # Tk 8.6.12: cget gives a Tcl object
+                    n.configure(wraplength=w)
+            card.bind("<Configure>", wrap)
+            self._ov_cards[key] = {"chip": chip, "note": note, "btn": btn, "link": lk}
+
+    def _set_ov_card(self, key, chip_text, chip_kind, note, button, command, style="", enabled=True):
+        C = COLORS
+        c = self._ov_cards[key]
+        fg, bg, bd = {"ok": (C["chip_ok_fg"], C["chip_ok_bg"], C["chip_ok_bd"]),
+                      "warn": (C["warning"], C["chip_warn_bg"], C["chip_warn_bd"]),
+                      "bad": (C["error"], C["chip_bad_bg"], C["chip_bad_bd"])}.get(
+            chip_kind, (C["text"], C["bg_card"], C["border"]))
+        c["chip"].configure(text=chip_text, fg=fg, bg=bg, highlightbackground=bd)
+        c["note"].configure(text=note)
+        bg_btn, fg_btn = {"primary": (C["accent"], "#ffffff"), "go": (C["btn_primary"], "#ffffff"),
+                          "stop": (C["chip_bad_bg"], C["error"])}.get(style, (C["bg_card"], C["text"]))
+        c["btn"].configure(text=button, command=command, bg=bg_btn, fg=fg_btn, activeforeground=fg_btn,
+                           state="normal" if enabled else "disabled",
+                           disabledforeground=C["text_dim"])
+
+    def _update_overview(self):
+        """Fill the Overview cards from the loaded subtitle (v0.10.1 · LY1)."""
+        if not getattr(self, "_ov_cards", None):
+            return
+        if not self.source_blocks:
+            self._ov_grid.pack_forget()
+            return
+        self._ov_grid.pack(fill="x", padx=self.px(12), pady=(self.px(10), self.px(4)))
+        # Sync
+        status = sync_status_text(self.doc) if self.doc is not None else ""
+        ref = getattr(self, "_ref_path", "")
+        vid = getattr(self, "_video_path", "")
+        info = getattr(self, "_sync_info", None)
+        check = getattr(self, "_sync_check", None)
+        if status:
+            saved = bool(info and info.get("output"))
+            self._set_ov_card("sync", "✓ " + status, "ok",
+                              t_('overview.saved') if saved else t_('overview.in_the_app_only_save_a'),
+                              t_('overview.save_synced_copy'), self._sync_save_copy, "primary", enabled=not saved)
+        else:
+            chk = check if check and check[2] is self.source_blocks else None
+            text, kind = sync_check_chip(chk[0], chk[1]) if chk else (t_('sync_row.not_checked'), "")
+            linked = (t_('overview.reference_p0', p0=self._ref_name(ref)) if ref else
+                      t_('overview.video_p0', p0=Path(vid).name) if vid else t_('overview.no_reference_or_video_linked_yet'))
+            self._set_ov_card("sync", text, kind, linked, t_('overview.check_sync'), self._ov_check_sync, "primary",
+                              enabled=not self.is_translating)
+        # Fix
+        if self._repair_log:
+            self._set_ov_card("fix", t_('overview.repaired'), "ok", t_('overview.p0_change_s_in_the_app', p0=len(self._repair_log)),
+                              t_('overview.save_repaired_copy'), self._save_repaired_copy, "primary")
+        elif self.problems:
+            note = problem_summary(self.problems).capitalize() + "."
+            self._set_ov_card("fix", t_('overview.p0_found', p0=len(self.problems)), "warn", note,
+                              t_('overview.fix_all_p0', p0=len(self.problems)), self._repair_now, "primary",
+                              enabled=not self.is_translating)
+        else:
+            self._set_ov_card("fix", t_('overview.no_problems'), "ok", t_('overview.the_source_check_found_nothing_to'),
+                              t_('overview.nothing_to_fix'), None, enabled=False)
+        # Translate
+        src = lang_ui(self._detected_code) if self._detected_code in _LANG_LABEL else t_('chips.language_unknown')
+        tgt = lang_ui(self.target_lang.get())
+        cost = self._cost_main.cget("text") if hasattr(self, "_cost_main") else ""
+        note = t_('overview.to_tgt', tgt=tgt) + (f", {cost}." if cost and cost != "—" else ".")
+        if self.is_translating:
+            self._set_ov_card("translate", src.split(" — ")[0], "", note, t_('set_cancel_state.stop'), self._cancel, "stop")
+        else:
+            self._set_ov_card("translate", src.split(" — ")[0], "" if self._detected_code else "warn", note,
+                              t_('overview.start'), lambda: self._start(sample=False), "go")
+        # Convert / Extract
+        self._set_ov_card("convert", self.doc.label if self.doc is not None else "", "",
+                          t_('overview.save_it_as_ass_webvtt_or'), t_('overview.convert'),
+                          lambda: self.notebook.select(self.TAB_CONVERT))
+
+    def _ov_check_sync(self):
+        """Overview → Check sync: the Sync tab with the Check method (against the reference or the video)."""
+        self.notebook.select(self.TAB_SYNC)
+        self._select_sync_method("check")
+
+    def _place_table(self):
+        """Show the Subtitles table in the Overview or Translate tab, whichever is open (LY1)."""
+        host = {self.TAB_OVERVIEW: self._ov_host, self.TAB_TRANSLATE: self._tr_host}.get(self._tab_index())
+        if host is None:
+            self._subs_frame.pack_forget()
+            return
+        self._subs_frame.pack(in_=host, fill="both", expand=True)
+        self._subs_frame.lift(host)
+
+    def _tab_index(self) -> int:
+        try:
+            return self.notebook.index(self.notebook.select())
+        except Exception:
+            return 0
 
     def _current_tab_name(self) -> str:
+        i = self._tab_index()
+        return TAB_NAMES_LY1[i] if 0 <= i < len(TAB_NAMES_LY1) else "overview"
+
+    def _select_table_tab(self):
+        """Bring the table into view without leaving the Translate tab (LY1)."""
+        if self._tab_index() not in (self.TAB_OVERVIEW, self.TAB_TRANSLATE):
+            self.notebook.select(self.TAB_OVERVIEW)
+
+    # FIX TAB (v0.10.1 · LY1: today's source check and repair as a tab) ───
+    def _build_fix_tab(self, t):
+        C = COLORS
+        self._fix_tab = t
+        self._fix_kind = None                    # None = every problem
+        nav = tk.Frame(t, bg=C["key_bg"], width=self.px(210))
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        tk.Frame(t, bg=C["border"], width=1).pack(side="left", fill="y")
+        tk.Label(nav, text=t_('fix_tab.problems_found'), font=FONTS["badge"], fg=C["accent"], bg=C["key_bg"], anchor="w").pack(
+            fill="x", padx=self.px(14), pady=(self.px(12), 4))
+        self._fix_nav = tk.Frame(nav, bg=C["key_bg"])
+        self._fix_nav.pack(fill="x")
+        main = tk.Frame(t, bg=C["bg_card"])
+        main.pack(side="left", fill="both", expand=True)
+        band = tk.Frame(main, bg=C["bg_card"])
+        band.pack(fill="x", padx=self.px(16), pady=(self.px(12), self.px(8)))
+        band.columnconfigure(0, weight=1)
+        left = tk.Frame(band, bg=C["bg_card"])
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, self.px(16)))
+        self._fix_verdict = tk.Frame(left, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
+        self._fix_verdict.pack(fill="x")
+        self._fix_title = tk.Label(self._fix_verdict, text=t_('fix_tab.open_a_subtitle_to_check_it'), font=FONTS["heading"],
+                                   fg=C["text_bright"], bg=C["bg_input"], anchor="w")
+        self._fix_title.pack(fill="x", padx=10, pady=(6, 0))
+        self._fix_sub = tk.Label(self._fix_verdict, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"],
+                                 anchor="w", justify="left")
+        self._fix_sub.pack(fill="x", padx=10, pady=(0, 6))
+        expl = tk.Label(left, text=t_('fix_tab.fix_all_changes_the_subtitle_in'), width=1,
+                        font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
+                        wraplength=self.px(420))
+        expl.pack(fill="x", pady=(6, 0))
+
+        def wrap_expl(e, n=expl):                 # UI1: wrap to the room left beside the buttons
+            w = max(120, e.width - 4)
+            if round(n.winfo_fpixels(n.cget("wraplength"))) != w:         # Tk 8.6.12: cget gives a Tcl object
+                n.configure(wraplength=w)
+        left.bind("<Configure>", wrap_expl)
+        self._check(left, t_('fix_tab.remove_ad_and_credit_lines_they'), self.remove_ads)
+        btns = tk.Frame(band, bg=C["bg_card"])
+        btns.grid(row=0, column=1, sticky="n")
+        btns.columnconfigure(0, weight=1, uniform="fixbtn")
+        self._fix_all_btn = self._flat_btn(btns, t_('fix_tab.fix_all'), self._repair_now, primary=True, bg=C["accent"], pady=5)
+        self._fix_undo_btn = self._flat_btn(btns, t_('fix_tab.undo'), self._repair_undo, pady=5)
+        self._fix_save_btn = self._flat_btn(btns, t_('overview.save_repaired_copy'), self._save_repaired_copy, pady=5)
+        for i, b in enumerate((self._fix_all_btn, self._fix_undo_btn, self._fix_save_btn)):
+            b.grid(row=i, column=0, sticky="ew", pady=(0 if i == 0 else 6, 0))
+        frame = tk.Frame(main, bg=C["bg_card"])
+        frame.pack(fill="both", expand=True)
+        self._fix_tree = ttk.Treeview(frame, columns=("num", "time", "kind", "detail"), show="headings",
+                                      style="Subs.Treeview", selectmode="browse")
+        for c, w, txt in (("num", 60, "#"), ("time", 120, t_('fix_tab.time')), ("kind", 190, t_('fix_tab.problem')), ("detail", 400, t_('fix_tab.detail'))):
+            self._fix_tree.heading(c, text=txt, anchor="w")
+            self._fix_tree.column(c, width=self.px(w), stretch=c == "detail", anchor="w")
+        self._fix_tree.tag_configure("warn", foreground=C["warning"])
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self._fix_tree.yview, style="D.Vertical.TScrollbar")
+        self._fix_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self._fix_tree.pack(side="left", fill="both", expand=True)
+        self._repair_snapshot = None
+
+    def _update_fix_tab(self):
+        """Fill the Fix tab from the source check (problems) or the repair log (v0.10.1 · LY1)."""
+        if not hasattr(self, "_fix_tree"):
+            return
+        C = COLORS
+        busy = self.is_translating
+        for w in self._fix_nav.winfo_children():
+            w.destroy()
+        self._fix_tree.delete(*self._fix_tree.get_children())
+        kinds = {}
+        for p in self.problems:
+            kinds[p["kind"]] = kinds.get(p["kind"], 0) + 1
+        if self._fix_kind not in kinds:
+            self._fix_kind = None
+
+        def nav_row(text, n, key):
+            on = key == self._fix_kind
+            r = tk.Frame(self._fix_nav, bg=C["select"] if on else C["key_bg"], cursor="hand2")
+            r.pack(fill="x")
+            a = tk.Label(r, text=text, font=FONTS["small"], fg=C["text"], bg=r.cget("bg"), anchor="w")
+            a.pack(side="left", padx=self.px(14), pady=3)
+            b = tk.Label(r, text=str(n), font=FONTS["tiny"], fg=C["warning"] if n else C["text_dim"], bg=r.cget("bg"))
+            b.pack(side="right", padx=self.px(12))
+            for w in (r, a, b):
+                w.bind("<Button-1>", lambda e, k=key: (setattr(self, "_fix_kind", k), self._update_fix_tab()))
+        if self._repair_log:
+            self._fix_title.configure(text=t_('fix_tab.repaired_p0_change_s', p0=len(self._repair_log)), fg=C["chip_ok_fg"])
+            self._fix_sub.configure(text=t_('fix_tab.in_the_app_only_save_repaired'))
+            self._fix_verdict.configure(highlightbackground=C["chip_ok_bd"])
+            for i, line in enumerate(self._repair_log):
+                self._fix_tree.insert("", "end", iid=f"log{i}", values=("", "", "changed", line))
+        elif self.problems:
+            for kind, n in kinds.items():
+                nav_row(PROBLEM_LABELS.get(kind, kind), n, kind)
+            nav_row(t_('fix_tab.every_problem'), len(self.problems), None)
+            self._fix_title.configure(text=f"⚠ {problem_summary(self.problems)}", fg=C["warning"])
+            self._fix_sub.configure(text=t_('fix_tab.found_when_the_file_was_opened'))
+            self._fix_verdict.configure(highlightbackground=C["chip_warn_bd"])
+            for i, p in enumerate(self.problems):
+                if self._fix_kind and p["kind"] != self._fix_kind:
+                    continue
+                b = self.source_blocks[p["block"]] if p.get("block") is not None else None
+                tcol = ""
+                if b is not None and _TS_RE.search(b["timestamp"]):
+                    tcol = ms_to_srt_time(timestamp_ms(b["timestamp"])[0])
+                self._fix_tree.insert("", "end", iid=f"p{i}", tags=("warn",),
+                                      values=(b["id"] if b else "–", tcol, PROBLEM_LABELS.get(p["kind"], p["kind"]),
+                                              p["detail"]))
+        else:
+            self._fix_title.configure(text=t_('fix_tab.no_problems_found') if self.source_blocks else
+                                      t_('fix_tab.open_a_subtitle_to_check_it'),
+                                      fg=C["chip_ok_fg"] if self.source_blocks else C["text_bright"])
+            self._fix_sub.configure(text=t_('overview.the_source_check_found_nothing_to') if self.source_blocks else "")
+            self._fix_verdict.configure(highlightbackground=C["border"])
+        n = len(self.problems)
+        self._fix_all_btn.configure(text=t_('fix_tab.fix_all_n', n=n) if n else t_('fix_tab.fix_all'),
+                                    state="normal" if n and not busy else "disabled")
+        self._fix_undo_btn.configure(state="normal" if self._repair_undo_ok() else "disabled")
+        self._fix_save_btn.configure(state="normal" if self._repair_log and not busy else "disabled")
+
+    def _repair_undo_ok(self) -> bool:
+        """Undo of Fix all is only safe while nothing else changed the blocks since: no sync applied or undone, no
+        translation or sample (their rows point into the repaired list), no run going."""
+        snap = getattr(self, "_repair_snapshot", None)
+        return bool(snap is not None and self.doc is not None and not self.is_translating and not self._tr_lines
+                    and len(self.doc.time_maps) == snap[3])
+
+    def _repair_undo(self):
+        """Undo Fix all (v0.10.1 · LY1): the blocks, the problems and the removed ASS events as before."""
+        if not self._repair_undo_ok():
+            return
+        blocks, problems, removed, _maps = self._repair_snapshot
+        self.source_blocks = blocks
+        self.doc.blocks = blocks
+        self.problems = problems
+        self.doc.removed_events = removed
+        self._repair_log = []
+        self._repair_snapshot = None
+        self._log(t_('repair_undo.repair_undone_the_subtitle_is_as'), "info")
+        self._update_file_info()
+        self._fill_table()
+        self._refresh_cost()
+
+    # CONVERT / EXTRACT TAB (v0.10.1 · CV1) ──────────────────────────
+    def _build_convert_tab(self, t):
+        C = COLORS
+        self._convert_tab = t
+        cfg = self._cfg.get("convert") if isinstance(self._cfg.get("convert"), dict) else {}
+        self._cv_mode = "one"
+        self._cv_files, self._cv_video, self._cv_tracks, self._cv_rows = [], "", [], {}
+        self._cv_job = None
+        self._cv_view = "output"
+        labels = [lbl for _, lbl, _ in WRITE_FORMATS]
+        fmt0 = cfg.get("format", "srt")
+        self._cv_fmt = tk.StringVar(value=next((lbl for f, lbl, _ in WRITE_FORMATS if f == fmt0), labels[0]))
+        enc_labels = [lbl for _, lbl in OUTPUT_ENCODINGS]
+        self._cv_enc = tk.StringVar(value=enc_labels[0])
+        sty = cfg.get("styling") if isinstance(cfg.get("styling"), dict) else {}
+        self._cv_keep_basic = tk.BooleanVar(value=sty.get("keep_basic", True))
+        self._cv_leave_signs = tk.BooleanVar(value=sty.get("leave_out_signs", True))
+        self._cv_fps = tk.StringVar(value="23.976")
+
+        band = tk.Frame(t, bg=C["bg_card"])
+        band.pack(fill="x", padx=self.px(16), pady=(self.px(10), self.px(6)))
+        band.columnconfigure(0, weight=3)
+        band.columnconfigure(1, weight=2)
+        left = tk.Frame(band, bg=C["bg_card"])
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, self.px(14)))
+        pills = tk.Frame(t, bg=C["bg_card"])               # the modes on their own row (fits at 1100 × 700)
+        pills.pack(fill="x", padx=self.px(16), pady=(self.px(12), 0), before=band)
+        self._cv_pills = {}
+        for key, text in (("one", t_('convert_tab.this_subtitle')), ("many", t_('convert_tab.several_files')), ("extract", t_('convert_tab.extract_from_a_video'))):
+            p = tk.Label(pills, text=text, font=FONTS["tiny"], padx=9, pady=2, cursor="hand2", highlightthickness=1)
+            p.pack(side="left", padx=(0, 6))
+            p.bind("<Button-1>", lambda e, k=key: self._cv_set_mode(k))
+            self._cv_pills[key] = p
+        self._cv_from = tk.Label(left, text="", font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w",
+                                 justify="left", wraplength=self.px(300))
+        self._cv_from.pack(fill="x")
+        links = tk.Frame(left, bg=C["bg_card"])
+        links.pack(fill="x", pady=(4, 0))
+        self._cv_link_files = self._link(links, t_('convert_tab.choose_files'), self._cv_choose_files)
+        self._cv_link_folder = self._link(links, t_('convert_tab.choose_a_folder'), self._cv_choose_folder)
+        self._cv_link_video = self._link(links, t_('convert_tab.choose_a_video'), self._cv_choose_video)
+        self._cv_links = links
+        self._cv_hint = tk.Label(left, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
+                                 justify="left", wraplength=self.px(330))
+        self._cv_hint.pack(fill="x", pady=(6, 0))
+
+        mid = tk.Frame(band, bg=C["bg_card"])
+        mid.grid(row=0, column=1, sticky="nsew", padx=(0, self.px(14)))
+        mid.columnconfigure(1, weight=1)
+        tk.Label(mid, text=t_('convert_tab.save_as'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).grid(row=0, column=0,
+                                                                                                   sticky="w")
+        self._cv_fmt_combo = ttk.Combobox(mid, textvariable=self._cv_fmt, values=labels, state="readonly",
+                                          style="Lang.TCombobox", font=FONTS["small"])
+        self._cv_fmt_combo.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        _no_wheel(self._cv_fmt_combo)
+        tk.Label(mid, text=t_('convert_tab.encoding'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).grid(row=1, column=0,
+                                                                                                    sticky="w", pady=(6, 0))
+        self._cv_enc_combo = ttk.Combobox(mid, textvariable=self._cv_enc, values=enc_labels, state="readonly",
+                                          style="Lang.TCombobox", font=FONTS["small"])
+        self._cv_enc_combo.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(6, 0))
+        _no_wheel(self._cv_enc_combo)
+        self._cv_fps_row = tk.Frame(mid, bg=C["bg_card"])
+        tk.Label(self._cv_fps_row, text=t_('convert_tab.frame_rate'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(
+            side="left")
+        tk.Entry(self._cv_fps_row, textvariable=self._cv_fps, width=8, font=FONTS["small"], bg=C["bg_input"],
+                 fg=C["text"], insertbackground=C["text"], relief="flat").pack(side="left", padx=(8, 0))
+        opts = tk.Frame(mid, bg=C["bg_card"])
+        opts.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self._check(opts, t_('convert_tab.keep_italic_bold_and_underline'), self._cv_keep_basic)
+        self._check(opts, t_('convert_tab.leave_out_signs_and_drawings'), self._cv_leave_signs)
+
+        right = tk.Frame(band, bg=C["bg_card"])
+        right.grid(row=0, column=2, sticky="n")
+        right.columnconfigure(0, weight=1, uniform="cvbtn")
+        self._cv_go = self._flat_btn(right, t_('convert_tab.convert_and_save'), self._cv_go_action, primary=True, bg=C["accent"],
+                                     pady=5)
+        self._cv_go.grid(row=0, column=0, sticky="ew")
+        self._cv_second = self._flat_btn(right, t_('convert_tab.open_the_result_here'), self._cv_second_action, pady=5)
+        self._cv_second.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self._cv_note = tk.Label(right, text=t_('convert_tab.the_original_is_never_changed'), font=FONTS["tiny"], fg=C["text_dim"],
+                                 bg=C["bg_card"], justify="left", wraplength=self.px(190))
+        self._cv_note.grid(row=2, column=0, sticky="w", pady=(6, 0))
+
+        fbar = tk.Frame(t, bg=C["bg_card"])
+        fbar.pack(fill="x", padx=self.px(16), pady=(0, self.px(4)))
+        self._cv_view_lbl = tk.Label(fbar, text=t_('convert_tab.preview'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"])
+        self._cv_view_lbl.pack(side="left", padx=(0, 6))
+        self._cv_view_pills = {}
+        for key in ("output", "lost"):
+            p = tk.Label(fbar, text=key, font=FONTS["tiny"], padx=9, pady=1, cursor="hand2", highlightthickness=1)
+            p.pack(side="left", padx=(0, 6))
+            p.bind("<Button-1>", lambda e, k=key: (setattr(self, "_cv_view", k), self._cv_refresh()))
+            self._cv_view_pills[key] = p
+        frame = tk.Frame(t, bg=C["bg_card"])
+        frame.pack(fill="both", expand=True)
+        self._cv_tree = ttk.Treeview(frame, show="headings", style="Subs.Treeview", selectmode="browse")
+        self._cv_tree.tag_configure("lost", foreground=C["warning"])
+        self._cv_tree.tag_configure("ok", foreground=C["chip_ok_fg"])
+        self._cv_tree.tag_configure("bad", foreground=C["error"])
+        self._cv_tree.tag_configure("off", foreground=C["text_dim"])
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self._cv_tree.yview, style="D.Vertical.TScrollbar")
+        self._cv_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self._cv_tree.pack(side="left", fill="both", expand=True)
+        self._cv_tree.bind("<ButtonRelease-1>", self._cv_tree_click)
+        for v in (self._cv_fmt, self._cv_keep_basic, self._cv_leave_signs):
+            v.trace_add("write", lambda *_: self._cv_refresh())
+        self._cv_set_mode("one")
+
+    # ── Convert / Extract: modes, preview and actions ───────────────
+    def _cv_fmt_info(self):
+        lbl = self._cv_fmt.get()
+        return next(((f, ext) for f, l, ext in WRITE_FORMATS if l == lbl), ("srt", ".srt"))
+
+    def _cv_enc_choice(self) -> str:
+        return next((k for k, l in OUTPUT_ENCODINGS if l == self._cv_enc.get()), "utf-8-sig")
+
+    def _cv_float_fps(self):
         try:
-            return ["subtitles", "names", "sync", "log"][self.notebook.index(self.notebook.select())]
-        except Exception:
-            return "subtitles"
+            return float(self._cv_fps.get().replace(",", "."))
+        except ValueError:
+            return None
+
+    def _cv_set_mode(self, mode: str):
+        self._cv_mode = mode
+        C = COLORS
+        for key, p in self._cv_pills.items():
+            on = key == mode
+            p.configure(fg=C["chip_sel_fg"] if on else C["text"], bg=C["chip_sel_bg"] if on else C["bg_card"],
+                        highlightbackground=C["chip_sel_bd"] if on else C["border"])
+        for w in (self._cv_link_files, self._cv_link_folder, self._cv_link_video):
+            w.pack_forget()
+        if mode == "many":
+            self._cv_link_files.pack(side="left")
+            self._cv_link_folder.pack(side="left", padx=(12, 0))
+        elif mode == "extract":
+            self._cv_link_video.pack(side="left")
+        self._cv_refresh()
+
+    def _cv_columns(self, cols):
+        tv = self._cv_tree
+        tv.delete(*tv.get_children())
+        tv.configure(columns=[c for c, _, _ in cols])
+        for c, w, text in cols:
+            tv.heading(c, text=text, anchor="w")
+            tv.column(c, width=self.px(w), stretch=w >= 200, anchor="w", minwidth=self.px(30))
+
+    def _cv_refresh(self):
+        """Fill the band and the table for the mode (called on any change; cheap enough for a whole film)."""
+        if not hasattr(self, "_cv_tree"):
+            return
+        C = COLORS
+        fmt, ext = self._cv_fmt_info()
+        if fmt == "microdvd":
+            self._cv_fps_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        else:
+            self._cv_fps_row.grid_forget()
+        busy = self._cv_job is not None
+        mode = self._cv_mode
+        for key, p in self._cv_view_pills.items():
+            p.pack_forget()
+        self._cv_view_lbl.configure(text=t_('convert_tab.preview') if mode == "one" else t_('cv_refresh.result'))
+        if mode == "one":
+            for key in ("output", "lost"):
+                self._cv_view_pills[key].pack(side="left", padx=(0, 6))
+            self._cv_go.configure(text=t_('convert_tab.convert_and_save'), state="normal" if self.doc is not None and not busy
+                                  else "disabled")
+            self._cv_second.configure(text=t_('convert_tab.open_the_result_here'), state="normal" if getattr(
+                self, "_cv_last_out", "") else "disabled")
+            self._cv_columns((("num", 60, "#"), ("now", 360, t_('sync_tab.now')), ("after", 360, t_('sync_tab.after'))))
+            if self.doc is None:
+                self._cv_from.configure(text=t_('cv_refresh.open_a_subtitle_first_open_or'))
+                self._cv_hint.configure(text="")
+                return
+            self._cv_from.configure(text=t_('cv_refresh.from_p0_p1_blocks_p2', p0=self.doc.label, p1=len(self.source_blocks), p2=middle_ellipsis(Path(self.input_path).name, 44)))
+            out = converted_path(self.input_path, ext)
+            self._cv_hint.configure(text=t_('cv_refresh.saves_next_to_the_source_as', p0=middle_ellipsis(Path(out).name, 48)))
+            try:
+                _text, changes = convert_doc(self.doc, fmt, self._cv_keep_basic.get(), self._cv_leave_signs.get(),
+                                             self._cv_float_fps(), blocks=self.source_blocks)
+            except Exception as e:
+                self._cv_hint.configure(text=t_('cv_refresh.cannot_convert_e', e=e))
+                return
+            by_n = {c[0]: c for c in changes if c[0]}
+            drawings = sum(1 for c in changes if not c[0])
+            if drawings:                                      # drawings are not blocks: one summary row on top
+                self._cv_tree.insert("", "end", iid="drawings", tags=("lost",),
+                                     values=("—", f"{drawings} drawing(s)", t_('cv_refresh.left_out_drawing')))
+            self._cv_view_pills["output"].configure(text=t_('cv_refresh.output'))
+            self._cv_view_pills["lost"].configure(text=t_('cv_refresh.lost_or_changed_p0', p0=len(changes)))
+            for key, p in self._cv_view_pills.items():
+                on = key == self._cv_view
+                p.configure(fg=C["chip_sel_fg"] if on else C["text"], bg=C["chip_sel_bg"] if on else C["bg_card"],
+                            highlightbackground=C["chip_sel_bd"] if on else C["border"])
+            for i, b in enumerate(self.source_blocks):
+                n = i + 1
+                now = " / ".join(l for l in b["text_lines"] if l.strip())
+                c = by_n.get(n)
+                if self._cv_view == "lost" and c is None:
+                    continue
+                after = (c[2].replace("\n", " / ") if c[2] else "— " + c[3] + " —") if c else now
+                self._cv_tree.insert("", "end", iid=f"b{n}", values=(n, now, after + ("  ⚠ " + c[3] if c and c[2]
+                                                                                        else "")),
+                                     tags=("lost",) if c else ())
+            return
+        if mode == "many":
+            self._cv_columns((("file", 360, t_('folder_report.file')), ("from", 150, t_('cv_refresh.from')), ("result", 300, t_('cv_refresh.result_2'))))
+            n = len(self._cv_files)
+            self._cv_from.configure(text=t_('cv_refresh.n_file_p0_chosen', n=n, p0='s' if n != 1 else '') if n else
+                                    t_('cv_refresh.choose_the_files_or_a_folder'))
+            self._cv_hint.configure(text=t_('cv_refresh.each_file_is_saved_next_to'))
+            self._cv_go.configure(text=t_('cv_refresh.convert_n_file_p0', n=n, p0='s' if n != 1 else '') if n else t_('cv_refresh.convert'),
+                                  state="normal" if n and not busy else "disabled")
+            self._cv_second.configure(text=t_('cv_refresh.stop'), state="normal" if busy else "disabled")
+            for i, p in enumerate(self._cv_files):
+                r = self._cv_rows.get(p, ("", ""))
+                self._cv_tree.insert("", "end", iid=f"f{i}", values=(Path(p).name, r[0], r[1]),
+                                     tags=(r[2],) if len(r) > 2 else ())
+            return
+        # extract
+        self._cv_columns((("pick", 34, "✓"), ("n", 40, "#"), ("lang", 170, t_('track_picker.language')), ("fmt", 110, t_('track_picker.format')),
+                          ("kind", 90, t_('cv_refresh.kind')), ("lines", 70, t_('track_picker.lines')), ("result", 260, t_('cv_refresh.result_2'))))
+        v = self._cv_video
+        texts = [t for t in self._cv_tracks if t["text"]]
+        picked = [t for t in texts if t.get("_pick")]
+        self._cv_from.configure(text=t_('cv_refresh.video_p0_p1_subtitle_tracks_p2', p0=middle_ellipsis(Path(v).name, 48), p1=len(self._cv_tracks), p2=len(texts)) if v else t_('cv_refresh.choose_a_video_mkv_mp4'))
+        self._cv_hint.configure(text=t_('cv_refresh.text_tracks_are_saved_next_to'))
+        self._cv_go.configure(text=t_('cv_refresh.extract_p0_track_p1', p0=len(picked), p1='s' if len(picked) != 1 else ''),
+                              state="normal" if picked and not busy else "disabled")
+        self._cv_second.configure(text=t_('cv_refresh.open_the_first_one_here'), state="normal" if picked and not busy
+                                  else "disabled")
+        for t in self._cv_tracks:
+            lang = language_name_ui(t.get("language", "")) or t.get("language") or "—"
+            kind = "forced" if t.get("forced") else "SDH" if t.get("sdh") else "full"
+            fmt_txt = f"{t.get('codec', '')} · {'text' if t['text'] else 'picture'}"
+            res = t.get("_result", "") or ("" if t["text"] else t_('cv_refresh.needs_ocr_v0_10_2'))
+            tag = "off" if not t["text"] else t.get("_tag", "")
+            self._cv_tree.insert("", "end", iid=f"t{t['n']}", tags=(tag,) if tag else (),
+                                 values=("☑" if t.get("_pick") else "☐" if t["text"] else "", t["n"], lang, fmt_txt,
+                                         kind, t.get("lines", "") or "", res))
+
+    def _cv_tree_click(self, event):
+        if self._cv_mode != "extract" or self._cv_job is not None:
+            return
+        iid = self._cv_tree.identify_row(event.y)
+        if not iid or not iid.startswith("t"):
+            return
+        t = next((x for x in self._cv_tracks if f"t{x['n']}" == iid), None)
+        if t is not None and t["text"]:
+            t["_pick"] = not t.get("_pick")
+            self._cv_refresh()
+
+    def _cv_choose_files(self):
+        exts = " ".join(f"*{e}" for e in convert_input_exts())
+        paths = filedialog.askopenfilenames(title=t_('cv_choose_files.subtitles_to_convert'), filetypes=[(t_('cv_choose_files.subtitles'), exts),
+                                                                                     (t_('tables.all_files'), "*.*")])
+        if paths:
+            self._cv_files, self._cv_rows = list(paths), {}
+            self._cv_refresh()
+
+    def _cv_choose_folder(self):
+        folder = filedialog.askdirectory(title=t_('cv_choose_folder.folder_with_subtitles_to_convert'))
+        if folder:
+            exts = set(convert_input_exts())
+            self._cv_files = [str(q) for q in sorted(Path(folder).iterdir()) if q.is_file() and q.suffix.lower() in exts]
+            self._cv_rows = {}
+            self._cv_refresh()
+
+    def _cv_choose_video(self, video: str = None):
+        if video is None:
+            start = Path(self._cv_video or self.input_path or ".").parent
+            video = filedialog.askopenfilename(title=t_('cv_choose_video.video_with_subtitles_inside'), initialdir=str(start),
+                                               filetypes=[(t_('choose_video_link.videos'), " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)),
+                                                          (t_('tables.all_files'), "*.*")])
+        if video:
+            self.ensure_ffmpeg(t_('cv_choose_video.extract_subtitles_from_a_video'), lambda ff: self._cv_read_video(ff, video))
+
+    def _cv_read_video(self, ff, video: str):
+        self._cv_video, self._cv_tracks = video, []
+        token = {"cancel": False}
+        self._cv_job = token
+        self._job_start("convert", self.TAB_CONVERT)
+        self._cv_refresh()
+        self._cv_from.configure(text=t_('cv_read_video.reading_p0', p0=middle_ellipsis(Path(video).name, 48)))
+
+        def work():
+            try:
+                info = srt_media.probe(ff, video, timeout=60)
+                tracks = srt_media.subtitle_tracks(info)
+                files = srt_media.extract_tracks(ff, video, tracks, cancel=lambda: token["cancel"]) if any(
+                    t["text"] for t in tracks) else {}
+                for t in tracks:
+                    t["file"] = files.get(t["index"], "")
+                    if t["file"]:
+                        try:
+                            t["lines"] = len(load_subtitle(t["file"]).blocks)
+                        except Exception:
+                            t["lines"], t["file"] = 0, ""
+                    t["_pick"] = bool(t["text"] and t["file"] and not t.get("forced") and not t.get("sdh"))
+                self._post(lambda: done(tracks, ""))
+            except srt_media.Cancelled:
+                self._post(lambda: done([], "cancelled"))
+            except Exception as e:
+                err = _err(e)
+                self._post(lambda: done([], err))
+
+        def done(tracks, error):
+            self._cv_job = None
+            self._job_end("convert", ok=error in ("", "cancelled"))
+            self._cv_tracks = tracks
+            if error and error != "cancelled":
+                self._log(t_('done.extract_could_not_read_p0_error', p0=Path(video).name, error=error), "error")
+            else:
+                self._log(t_('done.extract_p0_has_p1_subtitle_track', p0=Path(video).name, p1=len(tracks), p2=sum(1 for t in tracks if t['text'])), "info")
+            self._cv_refresh()
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cv_go_action(self):
+        if self._cv_mode == "one":
+            self._cv_convert_one()
+        elif self._cv_mode == "many":
+            self._cv_convert_many()
+        else:
+            self._cv_extract()
+
+    def _cv_second_action(self):
+        if self._cv_mode == "one":
+            if getattr(self, "_cv_last_out", ""):
+                self._load_source_file(self._cv_last_out)
+        elif self._cv_mode == "many":
+            if self._cv_job is not None:
+                self._cv_job["cancel"] = True
+        else:
+            picked = [t for t in self._cv_tracks if t.get("_pick") and t.get("file")]
+            if picked:
+                self._use_track(self._cv_video, picked[0], "source")
+
+    def _cv_convert_one(self, out: str = None):
+        if self.doc is None:
+            return
+        fmt, ext = self._cv_fmt_info()
+        out = out or converted_path(self.input_path, ext)
+        if Path(out).exists() and not messagebox.askyesno(
+                t_('cv_refresh.convert'), t_('cv_convert_one.p0_already_exists_replace_it_the', p0=Path(out).name), parent=self):
+            return
+        try:
+            text, changes = convert_doc(self.doc, fmt, self._cv_keep_basic.get(), self._cv_leave_signs.get(),
+                                        self._cv_float_fps(), blocks=self.source_blocks)   # after a sync / Fix all
+            note = write_converted(text, out, fmt, self._cv_enc_choice(), self.doc.encoding)
+        except Exception as e:
+            self._log(t_('cv_convert_one.convert_failed_e', e=e), "error")
+            messagebox.showerror(t_('cv_refresh.convert'), t_('cv_convert_one.nothing_was_saved_e', e=e), parent=self)
+            return
+        if note:
+            self._log(note, "warn")
+        self._cv_last_out = out
+        self._log(t_('cv_convert_one.converted_p0_p1_p2_line_s', p0=Path(self.input_path).name, p1=Path(out).name, p2=len(changes)), "success")
+        self.status_text.set(t_('cv_convert_one.converted_p0', p0=Path(out).name))
+        self._last_saved = out
+        self._show_open_link(True)
+        self._save_convert_cfg()
+        self._cv_refresh()
+
+    def _cv_convert_many(self):
+        files = list(self._cv_files)
+        if not files or self._cv_job is not None:
+            return
+        fmt, ext = self._cv_fmt_info()
+        keep, signs, fps, enc = (self._cv_keep_basic.get(), self._cv_leave_signs.get(), self._cv_float_fps(),
+                                 self._cv_enc_choice())
+        ff = self._ffmpeg()
+        token = {"cancel": False}
+        self._cv_job = token
+        self._cv_rows = {}
+        self._job_start("convert", self.TAB_CONVERT, determinate=True)
+        self._save_convert_cfg()
+        self._cv_refresh()
+
+        def work():
+            tmp = Path(tempfile.mkdtemp(prefix="srtstudio_conv_"))
+            ok = bad = 0
+            for i, p in enumerate(files):
+                if token["cancel"]:
+                    break
+                try:
+                    doc = load_for_convert(p, ff=ff, tmp_dir=tmp, fps=fps)
+                    text, changes = convert_doc(doc, fmt, keep, signs, fps)
+                    out = converted_path(p, ext)
+                    k = 1
+                    while Path(out).exists():                   # never overwrite, not even an earlier batch's output
+                        out = str(Path(p).with_name(Path(p).stem + (".converted" if k == 1 else f".converted{k}") + ext))
+                        k += 1
+                    write_converted(text, out, fmt, enc, doc.encoding)
+                    row = (doc.label, f"✓ {Path(out).name}" + (t_('cv_convert_many.p0_lost_or_changed', p0=len(changes)) if changes else "")
+                           + ("" if doc.enc_certain else t_('cv_convert_many.encoding_uncertain_check_the_letters')), "ok")
+                    ok += 1
+                except Exception as e:
+                    row = ("", f"✗ {e}", "bad")
+                    bad += 1
+                self._post(lambda p=p, row=row, i=i: (self._cv_rows.__setitem__(p, row),
+                                                      self._job_progress("convert", 100 * (i + 1) / len(files)),
+                                                      self._cv_refresh()))
+            self._post(lambda: done(ok, bad, token["cancel"]))
+
+        def done(ok, bad, cancelled):
+            self._cv_job = None
+            self._job_end("convert", ok=bad == 0)
+            self._log(t_('done.convert_ok_file_s_converted_bad', ok=ok, bad=bad) + (t_('done.stopped') if cancelled else ""),
+                      "success" if not bad else "warn")
+            self.status_text.set(t_('done.converted_ok_of_p0_file_s', ok=ok, p0=len(files)) + (t_('done.stopped_2') if cancelled else ""))
+            self._cv_refresh()
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cv_extract(self):
+        picked = [t for t in self._cv_tracks if t.get("_pick") and t.get("file")]
+        if not picked:
+            return
+        fmt, ext = self._cv_fmt_info()
+        taken, saved = set(), []
+        for t in picked:
+            try:
+                doc = load_subtitle(t["file"])
+                text, changes = convert_doc(doc, fmt, self._cv_keep_basic.get(), self._cv_leave_signs.get(),
+                                            self._cv_float_fps())
+                out = extract_name(self._cv_video, t, ext, taken)
+                if Path(out).exists() and not messagebox.askyesno(
+                        t_('cv_extract.extract'), t_('cv_extract.p0_already_exists_replace_it', p0=Path(out).name), parent=self):
+                    t["_result"], t["_tag"] = t_('cv_extract.skipped_exists'), "off"
+                    continue
+                write_converted(text, out, fmt, self._cv_enc_choice(), doc.encoding)
+                t["_result"], t["_tag"] = t_('cv_extract.saved_p0', p0=Path(out).name), "ok"
+                saved.append(out)
+            except Exception as e:
+                t["_result"], t["_tag"] = f"✗ {e}", "bad"
+        if saved:
+            self._last_saved = saved[0]
+            self._show_open_link(True)
+        self._log(t_('cv_extract.extract_p0_of_p1_track_s', p0=len(saved), p1=len(picked), p2=Path(self._cv_video).name),
+                  "success" if len(saved) == len(picked) else "warn")
+        self.status_text.set(t_('cv_extract.extracted_p0_track_s', p0=len(saved)))
+        self._save_convert_cfg()
+        self._cv_refresh()
+
+    def _save_convert_cfg(self):
+        fmt, _ext = self._cv_fmt_info()
+        save_config({"convert": {"format": fmt, "styling": {"keep_basic": self._cv_keep_basic.get(),
+                                                            "leave_out_signs": self._cv_leave_signs.get()}}})
 
     # SUBTITLES TAB ───────────────────────────────────────────────────
     def _build_subtitles_tab(self, t):
@@ -3715,19 +5189,18 @@ class App(tk.Tk):
             tk.Label(mid, image=self._icons[64], bg=C["bg_card"]).pack()
         self._drop_title = tk.Label(mid, text="", font=FONTS["heading"], fg=C["text_bright"], bg=C["bg_card"])
         self._drop_title.pack(pady=(12, 2))
-        tk.Label(mid, text="SRT · ASS/SSA · WebVTT · MicroDVD (.sub) · SAMI · TTML", font=FONTS["small"],
-                 fg=C["text_dim"], bg=C["bg_card"]).pack()
-        self._flat_btn(mid, "Open subtitle…", self._browse, primary=True, padx=18, pady=6,
-                       bg=C["accent"]).pack(pady=(14, 0))
-        self._recent_box = tk.Frame(mid, bg=C["bg_card"])
-        self._recent_box.pack(pady=(18, 0), fill="x")
+        tk.Label(mid, text=t_('subtitles_tab.the_cards_for_sync_fix_translate'),
+                 font=FONTS["small"], fg=C["text_dim"], bg=C["bg_card"]).pack()
+        tk.Label(mid, text=t_('subtitles_tab.without_a_file_sync_check_a'),
+                 font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(pady=(6, 0))
+        self._recent_box = self._left_recent           # v0.10.1 (LY1): the recent files are on the left
 
         # table view
         tv = tk.Frame(t, bg=C["bg_card"])
         self._table_view = tv
         bar = tk.Frame(tv, bg=C["bg_card"])
         bar.pack(fill="x", padx=self.px(12), pady=(self.px(8), self.px(6)))
-        tk.Label(bar, text="Show", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="left", padx=(0, 6))
+        tk.Label(bar, text=t_('subtitles_tab.show'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="left", padx=(0, 6))
         self._filter_btns = {}
         for key in ("all", "flagged", "repaired", "synced"):
             b = tk.Label(bar, text=key, font=FONTS["tiny"], padx=9, pady=1, cursor="hand2",
@@ -3739,7 +5212,7 @@ class App(tk.Tk):
                       insertbackground=C["text"], relief="flat", highlightbackground=C["border"],
                       highlightthickness=1, width=26)
         se.pack(side="right", ipady=2)
-        tk.Label(bar, text="Search", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="right", padx=6)
+        tk.Label(bar, text=t_('subtitles_tab.search'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="right", padx=6)
 
         detail = tk.Frame(tv, bg=C["detail_bg"], height=self.px(118))
         detail.pack(side="bottom", fill="x")
@@ -3764,7 +5237,7 @@ class App(tk.Tk):
             self.tree.column(c, width=self.px(widths[c]), stretch=c in ("src", "dst"),
                              anchor="center" if c == "flag" else "w", minwidth=self.px(30))
         self.tree.heading("num", text="#", anchor="w")
-        self.tree.heading("time", text="Time", anchor="w")
+        self.tree.heading("time", text=t_('subtitles_tab.time'), anchor="w")
         self.tree.heading("flag", text="⚑")
         self._update_table_headings()
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview, style="D.Vertical.TScrollbar")
@@ -3802,25 +5275,30 @@ class App(tk.Tk):
     def _update_table_headings(self):
         if not hasattr(self, "tree"):
             return
-        src = _LANG_LABEL.get(self.source_lang.get(), self.source_lang.get())
-        tgt = _LANG_LABEL.get(self.target_lang.get(), self.target_lang.get())
-        self.tree.heading("src", text=f"Source · {src}", anchor="w")
-        self.tree.heading("dst", text=f"Translation · {tgt}", anchor="w")
+        src = lang_ui(self.source_lang.get())
+        tgt = lang_ui(self.target_lang.get())
+        self.tree.heading("src", text=t_('table_headings.source_src', src=src), anchor="w")
+        self.tree.heading("dst", text=t_('table_headings.translation_tgt', tgt=tgt), anchor="w")
 
     def _show_empty_state(self):
         self._table_view.pack_forget()
         self._drop_zone.pack(fill="both", expand=True)
+        self._show_left_state(False)                      # v0.10.1 (LY1): the recent files are on the left
+        self._update_overview()
         for w in self._recent_box.winfo_children():
             w.destroy()
         self._recent = prune_recent(self._recent)
+        if not self._recent:
+            tk.Label(self._recent_box, text=t_('empty_state.no_recent_files_yet'), font=FONTS["tiny"], fg=COLORS["text_dim"],
+                     bg=COLORS["bg_card"], anchor="w").pack(fill="x")
         for p in self._recent[:4]:
             r = tk.Frame(self._recent_box, bg=COLORS["bg_input"], highlightbackground=COLORS["border"],
                          highlightthickness=1, cursor="hand2")
             r.pack(fill="x", pady=2)
-            name = tk.Label(r, text=middle_ellipsis(Path(p).name, 60), font=FONTS["small"], fg=COLORS["text"],
+            name = tk.Label(r, text=middle_ellipsis(Path(p).name, 34), font=FONTS["small"], fg=COLORS["text"],
                             bg=COLORS["bg_input"], anchor="w", padx=10, pady=4, cursor="hand2")
             name.pack(side="left", fill="x", expand=True)
-            when = datetime.fromtimestamp(Path(p).stat().st_mtime).strftime("%d %b") if Path(p).exists() else ""
+            when = date_ui(datetime.fromtimestamp(Path(p).stat().st_mtime), "%d %b") if Path(p).exists() else ""
             tk.Label(r, text=when, font=FONTS["tiny"], fg=COLORS["text_dim"], bg=COLORS["bg_input"],
                      padx=10).pack(side="right")
             for w in (r, name):
@@ -3831,7 +5309,7 @@ class App(tk.Tk):
         self._table_view.pack(fill="both", expand=True)
 
     def _update_drop_text(self):
-        self._drop_title.configure(text="Drop a subtitle here" if self._dnd_ok else "Open a subtitle")
+        self._drop_title.configure(text=t_('drop_text.open_a_subtitle_to_see_what'))
 
     def _update_filter_buttons(self):
         C = COLORS
@@ -3839,8 +5317,8 @@ class App(tk.Tk):
         n_flag = len(self._flags)
         n_rep = sum(1 for b in self.source_blocks if b.get("_repaired"))
         n_syn = sum(1 for b in self.source_blocks if b.get("_synced"))
-        labels = {"all": f"All {n_all:,}", "flagged": f"Flagged {n_flag}", "repaired": f"Repaired {n_rep}",
-                  "synced": f"Synced {n_syn:,}"}
+        labels = {"all": t_('filter_buttons.all_n_all', n_all=n_all), "flagged": t_('filter_buttons.flagged_n_flag', n_flag=n_flag), "repaired": t_('filter_buttons.repaired_n_rep', n_rep=n_rep),
+                  "synced": t_('filter_buttons.synced_n_syn', n_syn=n_syn)}
         for key, b in self._filter_btns.items():
             on = self._filter.get() == key
             b.configure(text=labels[key], fg=C["chip_sel_fg"] if on else C["text"],
@@ -3885,6 +5363,7 @@ class App(tk.Tk):
             self.tree.see(sel[0])
         self._layout_columns()
         self._show_detail()
+        self._update_translation_row()
 
     def _show_detail(self):
         sel = self.tree.selection()
@@ -3892,61 +5371,117 @@ class App(tk.Tk):
         t.configure(state="normal")
         t.delete("1.0", "end")
         if not sel:
-            self._detail_meta.configure(text="Select a row to see the whole block. The translation column fills "
-                                             "during a run." if self.source_blocks else "")
+            self._detail_meta.configure(text=t_('detail.select_a_row_to_see_the') if self.source_blocks else "")
             t.configure(state="disabled")
             return
         i = int(sel[0])
         b = self.source_blocks[i]
         flags = ", ".join(self._flags.get(i, []))
         self._detail_meta.configure(text=f"#{b['id']}   {b['timestamp']}" + (f"    ⚠ {flags}" if flags else "")
-                                    + ("    repaired" if b.get("_repaired") else "")
-                                    + ("    synced" if b.get("_synced") else ""),
+                                    + (t_('detail.repaired') if b.get("_repaired") else "")
+                                    + (t_('detail.synced') if b.get("_synced") else ""),
                                     fg=COLORS["warning"] if flags else COLORS["text_dim"])
         t.insert("end", "\n".join(b["text_lines"]) + "\n")
         if i in self._tr_lines:
             t.insert("end", "\n".join(self._tr_lines[i]), "dst")
         t.configure(state="disabled")
 
-    # NAMES TAB ───────────────────────────────────────────────────────
+    # NAMES (v0.10.1 · LY1: a model + a window built when opened; was the Names tab) ───────────
+    def _show_names_window(self):
+        if self._names_win is not None and self._names_win.winfo_exists():
+            self._names_win.deiconify()
+            self._names_win.lift()
+            return
+        C = COLORS
+        win = tk.Toplevel(self)
+        win.title(t_('names_window.names_p0', p0=Path(self.input_path).name) if self.input_path else t_('names_window.names'))
+        win.configure(bg=C["bg_card"])
+        win.geometry(f"{self.px(560)}x{self.px(460)}")
+        win.minsize(self.px(420), self.px(320))
+        win.transient(self)
+        self._names_win = win
+        self._build_names_tab(win)
+        self._gloss_text.insert("1.0", self._names)
+        self._update_names_count()
+
+        def closed(event=None):
+            if event is not None and event.widget is not win:
+                return
+            self._sync_names_from_window()
+            self._names_win = None
+        win.bind("<Destroy>", closed)
+        win.protocol("WM_DELETE_WINDOW", lambda: (self._sync_names_from_window(), win.destroy()))
+        self._decorate(win)
+
+    def _sync_names_from_window(self):
+        """Copy what the user typed in the Names window into the model."""
+        w = self._names_win
+        if w is not None:
+            try:
+                self._names = self._gloss_text.get("1.0", "end").strip()
+            except tk.TclError:
+                pass
+
+    def _set_names(self, text: str):
+        self._names = (text or "").strip()
+        w = self._names_win
+        if w is not None:
+            try:
+                self._gloss_text.delete("1.0", "end")
+                self._gloss_text.insert("1.0", self._names)
+            except tk.TclError:
+                pass
+        self._update_names_count()
+
+    def _set_names_busy(self, busy: bool):
+        self._names_busy = busy
+        C = COLORS
+        try:
+            self._detect_link.configure(fg=C["text_dim"] if busy else C["accent"], cursor="" if busy else "hand2")
+        except (tk.TclError, AttributeError):
+            pass
+        if self._names_win is not None:
+            try:
+                self._names_btn.configure(state="disabled" if busy else "normal")
+            except tk.TclError:
+                pass
+
     def _build_names_tab(self, t):
         C = COLORS
         top = tk.Frame(t, bg=C["bg_card"])
         top.pack(fill="x", padx=self.px(14), pady=(self.px(12), 4))
-        tk.Label(top, text="PRESERVE NAMES — never translated", font=FONTS["badge"], fg=C["accent"],
+        tk.Label(top, text=t_('names_tab.preserve_names_never_translated'), font=FONTS["badge"], fg=C["accent"],
                  bg=C["bg_card"]).pack(side="left")
         tk.Label(top, textvariable=self._names_count, font=FONTS["tiny"], fg=C["text_dim"],
                  bg=C["bg_card"]).pack(side="right")
-        tk.Label(t, text="One name per line: people, companies, schools, institutions, brands, titles. Countries "
-                         "and cities are translated normally. The list belongs to the subtitle that is loaded; a "
-                         "<file>.names.txt next to it is loaded automatically.",
+        tk.Label(t, text=t_('names_tab.one_name_per_line_people_companies'),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(640)).pack(fill="x", padx=self.px(14))
         self._gloss_text = tk.Text(t, font=FONTS["mono"], bg=C["bg_input"], fg=C["text"],
                                    insertbackground=C["text"], relief="flat", wrap="word",
                                    highlightbackground=C["border"], highlightthickness=1, padx=8, pady=6)
         self._gloss_text.pack(fill="both", expand=True, padx=self.px(14), pady=(8, 6))
-        self._gloss_text.bind("<KeyRelease>", lambda e: self._update_names_count())
+        self._gloss_text.bind("<KeyRelease>", lambda e: (self._sync_names_from_window(), self._update_names_count()))
         row = tk.Frame(t, bg=C["bg_card"])
         row.pack(fill="x", padx=self.px(14), pady=(0, 6))
-        self._names_btn = self._flat_btn(row, "✦  Auto-detect names (Claude)", self._auto_detect_names,
+        self._names_btn = self._flat_btn(row, t_('names_tab.auto_detect_names_claude'), self._auto_detect_names,
                                          font=FONTS["tiny"], pady=4)
         self._names_btn.pack(side="left")
-        Tooltip(self._names_btn, "Ask the cheapest Claude model to list the proper names in the loaded file.\n"
-                                 "Costs a fraction of a cent. Review the list before you start.")
-        self._flat_btn(row, "Save next to the subtitle", self._save_glossary_sidecar, dim=True,
+        Tooltip(self._names_btn, t_('translate_panel.ask_the_cheapest_claude_model_to'))
+        self._flat_btn(row, t_('names_tab.save_next_to_the_subtitle'), self._save_glossary_sidecar, dim=True,
                        font=FONTS["tiny"], pady=4).pack(side="left", padx=(6, 0))
-        self._flat_btn(row, "Load from file…", self._load_glossary_file, dim=True, font=FONTS["tiny"],
+        self._flat_btn(row, t_('names_tab.load_from_file'), self._load_glossary_file, dim=True, font=FONTS["tiny"],
                        pady=4).pack(side="left", padx=(6, 0))
-        self._flat_btn(row, "Clear", self._clear_glossary, dim=True, font=FONTS["tiny"], pady=4).pack(side="right")
-        self._gloss_status = tk.Label(t, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w")
+        self._flat_btn(row, t_('names_tab.clear'), self._clear_glossary, dim=True, font=FONTS["tiny"], pady=4).pack(side="right")
+        self._gloss_status = tk.Label(t, textvariable=self._names_status, font=FONTS["tiny"], fg=C["text_dim"],
+                                      bg=C["bg_card"], anchor="w")
         self._gloss_status.pack(fill="x", padx=self.px(14), pady=(0, 10))
+        if self._names_busy:
+            self._names_btn.configure(state="disabled")
 
     def _glossary_text(self) -> str:
-        try:
-            return self._gloss_text.get("1.0", "end").strip()
-        except Exception:
-            return ""
+        self._sync_names_from_window()
+        return self._names.strip()
 
     def _glossary_terms(self) -> list:
         return parse_glossary(self._glossary_text())
@@ -3955,8 +5490,9 @@ class App(tk.Tk):
         n = len(self._glossary_terms())
         self._names_count.set(f"{n} name{'s' if n != 1 else ''}")
         try:
-            self.notebook.tab(self.TAB_NAMES, text=f"  Names {n}  " if n else "  Names  ")
-        except Exception:
+            self._names_line.configure(text=t_('names_count.n_name_p0_for_this_subtitle', n=n, p0='s' if n != 1 else '') if n
+                                       else t_('names_count.no_names_for_this_subtitle'))
+        except (tk.TclError, AttributeError):
             pass
 
     def _merge_glossary(self, terms: list) -> int:
@@ -3964,51 +5500,53 @@ class App(tk.Tk):
         new = [t for t in terms if t.lower() not in existing]
         if new:
             cur = self._glossary_text()
-            self._gloss_text.insert("end", ("\n" if cur else "") + "\n".join(new))
+            self._set_names(cur + ("\n" if cur else "") + "\n".join(new))
         self._update_names_count()
         self._refresh_cost()
         return len(new)
 
     def _clear_glossary(self):
-        self._gloss_text.delete("1.0", "end")
-        self._update_names_count()
-        self._gloss_status.configure(text="")
+        self._set_names("")
+        self._names_status.set("")
         self._refresh_cost()
 
     def _load_glossary_file(self):
-        path = filedialog.askopenfilename(title="Load names list",
-                                          filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        path = filedialog.askopenfilename(title=t_('load_glossary_file.load_names_list'),
+                                          filetypes=[(t_('load_glossary_file.text_files'), "*.txt"), (t_('tables.all_files'), "*.*")])
         if not path:
             return
         try:
             n = self._merge_glossary(parse_glossary(Path(path).read_text(encoding="utf-8")))
-            self._gloss_status.configure(text=f"Loaded {Path(path).name}: {n} new names")
+            self._names_status.set(t_('load_glossary_file.loaded_p0_n_new_names', p0=Path(path).name, n=n))
         except Exception as e:
-            messagebox.showerror("Load failed", str(e))
+            messagebox.showerror(t_('load_glossary_file.load_failed'), str(e))
 
     def _save_glossary_sidecar(self):
         if not self.input_path:
-            messagebox.showwarning("No file", "Open a subtitle first.")
+            messagebox.showwarning(t_('save_glossary_sidecar.no_file'), t_('save_glossary_sidecar.open_a_subtitle_first'))
             return
         path = glossary_sidecar_path(self.input_path)
         try:
             path.write_text("\n".join(self._glossary_terms()) + "\n", encoding="utf-8")
-            self._gloss_status.configure(text=f"Saved: {path.name}")
-            self._log(f"Names saved to {path}", "info")
+            self._names_status.set(t_('save_glossary_sidecar.saved_p0', p0=path.name))
+            self._log(t_('save_glossary_sidecar.names_saved_to_path', path=path), "info")
         except Exception as e:
-            messagebox.showerror("Save failed", str(e))
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), str(e))
 
     def _auto_detect_names(self):
         if not self.source_blocks:
-            messagebox.showwarning("No file", "Open a subtitle first.")
+            messagebox.showwarning(t_('save_glossary_sidecar.no_file'), t_('save_glossary_sidecar.open_a_subtitle_first'))
             return
         if not self._api_key.strip():
-            messagebox.showwarning("API Key", "Auto-detect needs a Claude API key (Settings).")
+            messagebox.showwarning(t_('auto_detect_names.api_key'), t_('auto_detect_names.auto_detect_needs_a_claude_api'))
             return
         mid = DEFAULT_MODEL if self.catalog.has_model(DEFAULT_MODEL) else self.claude_model.get()
         model_info = self.catalog.model(mid)
-        self._names_btn.configure(state="disabled")
-        self._gloss_status.configure(text=f"Detecting names with {model_info['display_name']}…")
+        if self._names_busy:
+            return
+        self._set_names_busy(True)
+        self._job_start("names", self.TAB_TRANSLATE)                      # v0.10.1 (PG1)
+        self._names_status.set(t_('auto_detect_names.detecting_names_with_p0', p0=model_info['display_name']))
         file_at_start = self.input_path
         blocks = self.source_blocks
         src_label = _LANG_LABEL.get(self.source_lang.get(), self.source_lang.get())
@@ -4022,50 +5560,111 @@ class App(tk.Tk):
 
                 def done():
                     if not same_file(file_at_start, self.input_path):
-                        self._log(f"Auto-detect names finished for a file that is no longer loaded  ·  {cost}", "warn")
+                        self._log(t_('done.auto_detect_names_finished_for_a', cost=cost), "warn")
                         return
                     self.cost_ledger.add("names", mid, usage, price)
+                    if getattr(usage, "declined", False):              # v0.10.1 (RF1)
+                        self._names_status.set(t_('done.no_names_found_the_model_declined', cost=cost))
+                        self._log(t_('done.auto_detect_names_no_names_found', cost=cost), "warn")
+                        return
                     n = self._merge_glossary(names)
-                    self._gloss_status.configure(text=f"{len(names)} names found, {n} added  ·  cost {cost}")
-                    self._log(f"Auto-detect names: {len(names)} found, {n} added  ·  {cost}", "accent")
+                    self._names_status.set(t_('done.p0_names_found_n_added_cost', p0=len(names), n=n, cost=cost))
+                    self._log(t_('done.auto_detect_names_p0_found_n', p0=len(names), n=n, cost=cost), "accent")
                 self._post(done)
             except Exception as e:
                 msg = _err(e)
-                self._post(lambda: (self._gloss_status.configure(text=f"Failed: {msg}"),
-                                    self._log(f"Auto-detect names failed: {msg}", "error")))
+                self._post(lambda: (self._names_status.set(t_('work.failed_msg', msg=msg)),
+                                    self._log(t_('work.auto_detect_names_failed_msg', msg=msg), "error")))
             finally:
-                self._post(lambda: self._names_btn.configure(state="normal"))
+                self._post(lambda: (self._set_names_busy(False), self._job_end("names")))
         threading.Thread(target=work, daemon=True).start()
 
     # LOG TAB ─────────────────────────────────────────────────────────
     def _build_log_tab(self, t):
+        """v0.10.1 (LG1): timed lines with a source tag, filters, Copy and Save log…"""
         C = COLORS
-        row = tk.Frame(t, bg=C["bg_card"])
-        row.pack(side="bottom", fill="x", padx=self.px(10), pady=(0, self.px(8)))
-        b = self._flat_btn(row, "Save log…", self._save_log, dim=True, font=FONTS["tiny"], pady=3)
+        self._log_records = []           # {"time", "src", "tag", "msg", "run"}
+        self._log_run = 0                # increases when a job starts ("This run only")
+        self._log_mode = "all"
+        bar = tk.Frame(t, bg=C["bg_card"])
+        bar.pack(side="top", fill="x", padx=self.px(12), pady=(self.px(8), self.px(4)))
+        tk.Label(bar, text=t_('subtitles_tab.show'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="left", padx=(0, 6))
+        self._log_pills = {}
+        for key in ("all", "warn", "error", "run"):
+            p = tk.Label(bar, text=key, font=FONTS["tiny"], padx=9, pady=1, cursor="hand2", highlightthickness=1)
+            p.pack(side="left", padx=(0, 6))
+            p.bind("<Button-1>", lambda e, k=key: self._set_log_mode(k))
+            self._log_pills[key] = p
+        b = self._flat_btn(bar, t_('log_tab.save_log'), self._save_log, dim=True, font=FONTS["tiny"], pady=2)
         b.pack(side="right")
-        Tooltip(b, "Save the Activity Log as a text file  (Ctrl+S on this tab)")
+        Tooltip(b, t_('log_tab.save_the_lines_shown_as_a'))
+        c = self._flat_btn(bar, t_('log_tab.copy'), self._copy_log, dim=True, font=FONTS["tiny"], pady=2)
+        c.pack(side="right", padx=(0, 6))
+        Tooltip(c, t_('log_tab.copy_the_lines_shown'))
         self.log_text = scrolledtext.ScrolledText(t, font=FONTS["mono_sm"], bg=C["bg_card"], fg=C["text_dim"],
                                                   insertbackground=C["text"], selectbackground=C["select"],
                                                   relief="flat", state="disabled", wrap="word", highlightthickness=0)
-        self.log_text.pack(fill="both", expand=True, padx=self.px(10), pady=self.px(8))
+        self.log_text.pack(fill="both", expand=True, padx=self.px(10), pady=(0, self.px(8)))
         for tag, color in [("info", C["text_dim"]), ("success", C["success"]), ("warn", C["warning"]),
-                           ("error", C["error"]), ("accent", C["accent"])]:
+                           ("error", C["error"]), ("accent", C["accent"]), ("src", C["accent_soft"]),
+                           ("time", C["text_dim"])]:
             self.log_text.tag_configure(tag, foreground=color)
+        self._update_log_pills()
+
+    def _update_log_pills(self):
+        C = COLORS
+        n_warn = sum(1 for r in self._log_records if r["tag"] in ("warn", "error"))
+        n_err = sum(1 for r in self._log_records if r["tag"] == "error")
+        labels = {"all": t_('log_pills.all'), "warn": t_('log_pills.warnings_n_warn', n_warn=n_warn), "error": t_('log_pills.errors_n_err', n_err=n_err), "run": t_('log_pills.this_run_only')}
+        for key, p in self._log_pills.items():
+            on = key == self._log_mode
+            p.configure(text=labels[key], fg=C["chip_sel_fg"] if on else C["text"],
+                        bg=C["chip_sel_bg"] if on else C["bg_card"],
+                        highlightbackground=C["chip_sel_bd"] if on else C["border"])
+
+    def _set_log_mode(self, mode: str):
+        self._log_mode = mode
+        self._render_log()
+
+    def _log_insert(self, rec: dict):
+        t = self.log_text
+        t.insert("end", f"[{rec['time']}] ", "time")
+        t.insert("end", f"{rec['src']:<9} ", "src")
+        t.insert("end", rec["msg"] + "\n", rec["tag"])
+
+    def _render_log(self):
+        t = self.log_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        for rec in self._log_records:
+            if log_line_passes(rec, self._log_mode, self._log_run):
+                self._log_insert(rec)
+        t.see("end")
+        t.configure(state="disabled")
+        self._update_log_pills()
+
+    def _shown_log_text(self) -> str:
+        return "".join(f"[{r['time']}] {r['src']:<9} {r['msg']}\n" for r in self._log_records
+                       if log_line_passes(r, self._log_mode, self._log_run))
+
+    def _copy_log(self):
+        self.clipboard_clear()
+        self.clipboard_append(self._shown_log_text())
+        self.status_text.set(t_('copy_log.log_copied'))
 
     def _save_log(self):
         stem = strip_language_tag(Path(self.input_path).stem) if self.input_path else "srt-studio"
-        out = filedialog.asksaveasfilename(title="Save log", defaultextension=".txt",
+        out = filedialog.asksaveasfilename(title=t_('save_log.save_log'), defaultextension=".txt",
                                            initialfile=f"{stem}.log.txt",
                                            initialdir=str(Path(self.input_path).parent) if self.input_path else "",
-                                           filetypes=[("Text files", "*.txt")])
+                                           filetypes=[(t_('load_glossary_file.text_files'), "*.txt")])
         if not out:
             return
         try:
-            _atomic_write_text(Path(out), self.log_text.get("1.0", "end"))
-            self.status_text.set(f"Log saved: {Path(out).name}")
+            _atomic_write_text(Path(out), self._shown_log_text())     # v0.10.1 (LG1): the lines shown
+            self.status_text.set(t_('save_log.log_saved_p0', p0=Path(out).name))
         except Exception as e:
-            messagebox.showerror("Save failed", str(e))
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), str(e))
 
     # SYNC TAB (v0.10.0 · S1) ───────────────────────────────────────
     def _build_sync_tab(self, t):
@@ -4103,9 +5702,18 @@ class App(tk.Tk):
             a = tk.Label(row, text=label, font=FONTS["small"], anchor="w", bg=C["bg_card"], padx=8, pady=4,
                          cursor="hand2")
             a.pack(side="left")
-            b = tk.Label(row, text=note if ready else "coming", font=FONTS["tiny"], bg=C["bg_card"],
+            b = tk.Label(row, text=note if ready else t_('sync_tab.coming'), font=FONTS["tiny"], bg=C["bg_card"],
                          fg=C["text_dim"], cursor="hand2")
             b.pack(side="right", padx=(0, 8))
+            Tooltip(a, note if ready else t_('sync_tab.coming'))
+
+            def fit(e, a=a, b=b):                      # UI1: the note only when label and note both fit
+                room = e.width - a.winfo_reqwidth() - b.winfo_reqwidth() - self.px(12)
+                if room < 0 and b.winfo_manager():
+                    b.pack_forget()
+                elif room >= 0 and not b.winfo_manager():
+                    b.pack(side="right", padx=(0, 8))
+            row.bind("<Configure>", fit)
             for w in (row, a, b):
                 w.bind("<Button-1>", lambda e, k=key: self._select_sync_method(k))
             self._sync_items[key] = (row, a, b, ready)
@@ -4117,19 +5725,17 @@ class App(tk.Tk):
         # bottom first, so the buttons and the timeline always show
         bar = tk.Frame(main, bg=C["bg_card"])
         bar.pack(side="bottom", fill="x", pady=(self.px(10), 0))
-        self._sync_apply_btn = self._flat_btn(bar, "Apply", self._sync_apply, primary=True, padx=18, pady=5)
+        self._sync_apply_btn = self._flat_btn(bar, t_('sync_tab.apply'), self._sync_apply, primary=True, padx=18, pady=5)
         self._sync_apply_btn.pack(side="right")
-        Tooltip(self._sync_apply_btn, "Give the loaded subtitle these times. The file on disk is not changed;\n"
-                                      "a translation started afterwards uses the new times.")
-        self._sync_save_btn = self._flat_btn(bar, "Save synced copy…", self._sync_save_copy, padx=12, pady=5)
+        Tooltip(self._sync_apply_btn, t_('sync_tab.give_the_loaded_subtitle_these_times'))
+        self._sync_save_btn = self._flat_btn(bar, t_('overview.save_synced_copy'), self._sync_save_copy, padx=12, pady=5)
         self._sync_save_btn.pack(side="right", padx=(0, 6))
-        Tooltip(self._sync_save_btn, "Write the synced subtitle to a file. Overwriting the original first\n"
-                                     "writes <name>.bak (an older .bak is never replaced).")
-        self._sync_report_btn = self._flat_btn(bar, "Report…", self._show_sync_report, padx=12, pady=5)
+        Tooltip(self._sync_save_btn, t_('sync_tab.write_the_synced_subtitle_to_a'))
+        self._sync_report_btn = self._flat_btn(bar, t_('sync_tab.report'), self._show_sync_report, padx=12, pady=5)
         self._sync_report_btn.pack(side="right", padx=(0, 6))
-        self._sync_undo_btn = self._flat_btn(bar, "Undo sync", self._sync_undo, dim=True, padx=12, pady=5)
+        self._sync_undo_btn = self._flat_btn(bar, t_('sync_tab.undo_sync'), self._sync_undo, dim=True, padx=12, pady=5)
         self._sync_undo_btn.pack(side="left")
-        Tooltip(self._sync_undo_btn, "Restore the times the subtitle had when it was opened")
+        Tooltip(self._sync_undo_btn, t_('sync_tab.restore_the_times_the_subtitle_had'))
 
         tl = tk.Frame(main, bg=C["bg_card"])
         tl.pack(side="bottom", fill="x", pady=(self.px(10), 0))
@@ -4181,8 +5787,8 @@ class App(tk.Tk):
         cols = ("num", "old", "new", "text", "ref")
         self._sync_tree = ttk.Treeview(pv, columns=cols, show="headings", style="Subs.Treeview",
                                        selectmode="none", height=6)
-        for c, w, txt in (("num", 54, "#"), ("old", 112, "Now"), ("new", 112, "After"), ("text", 300, "Text"),
-                          ("ref", 260, "Reference at that time")):
+        for c, w, txt in (("num", 54, "#"), ("old", 112, t_('sync_tab.now')), ("new", 112, t_('sync_tab.after')), ("text", 300, t_('sync_tab.text')),
+                          ("ref", 260, t_('sync_tab.reference_at_that_time'))):
             self._sync_tree.heading(c, text=txt, anchor="w")
             self._sync_tree.column(c, width=self.px(w), stretch=c in ("text", "ref"), anchor="w",
                                    minwidth=self.px(30))
@@ -4213,7 +5819,7 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
-        tk.Label(row, text="Offset", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        tk.Label(row, text=t_('shift_panel.offset'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
         self._sh_var = tk.StringVar(value="0.000")
         e = self._sync_entry(row, self._sh_var, 12)
         e.pack(side="left", padx=(8, 4), ipady=2)
@@ -4223,8 +5829,7 @@ class App(tk.Tk):
             self._flat_btn(row, label, lambda d=d: self._nudge_shift(d), font=FONTS["tiny"], padx=9,
                            pady=2).pack(side="left", padx=(6 if label == "−1 s" else 4, 0))
         self._sh_var.trace_add("write", lambda *_: self._sync_recompute())
-        self._panel_help(p, "Subtitles appear too late → negative value; too early → positive. Seconds (−2.35) "
-                            "or a time (00:00:02,350).").pack(fill="x", pady=(6, 0))
+        self._panel_help(p, t_('shift_panel.subtitles_appear_too_late_negative_value')).pack(fill="x", pady=(6, 0))
         return p
 
     def _nudge_shift(self, delta_ms):
@@ -4240,10 +5845,10 @@ class App(tk.Tk):
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
         values = ["23.976", "24", "25", "29.97", "30"]
-        tk.Label(row, text="Subtitle made for", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        tk.Label(row, text=t_('scale_panel.subtitle_made_for'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
         self._fr_from = tk.StringVar(value="25")
         self._fr_to = tk.StringVar(value="25")
-        for var, lbl in ((self._fr_from, None), (self._fr_to, "fps  →  video")):
+        for var, lbl in ((self._fr_from, None), (self._fr_to, t_('scale_panel.fps_video'))):
             if lbl:
                 tk.Label(row, text=lbl, font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left",
                                                                                                 padx=(6, 0))
@@ -4252,18 +5857,17 @@ class App(tk.Tk):
             cb.pack(side="left", padx=(8, 0))
             _no_wheel(cb)
             var.trace_add("write", lambda *_: self._sync_recompute())
-        tk.Label(row, text="fps", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left", padx=(6, 0))
+        tk.Label(row, text=t_('scale_panel.fps'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left", padx=(6, 0))
         pr = tk.Frame(p, bg=C["bg_card"])
         pr.pack(fill="x", pady=(8, 0))
-        tk.Label(pr, text="Presets", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="left",
+        tk.Label(pr, text=t_('scale_panel.presets'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"]).pack(side="left",
                                                                                                 padx=(0, 4))
         for f, to in srt_sync.FPS_PRESETS:
             chip = tk.Label(pr, text=f"{f:g} → {to:g}", font=FONTS["tiny"], fg=C["text"], bg=C["bg_input"],
                             padx=7, cursor="hand2", highlightthickness=1, highlightbackground=C["border"])
             chip.pack(side="left", padx=(4, 0))
             chip.bind("<Button-1>", lambda e, f=f, to=to: (self._fr_from.set(f"{f:g}"), self._fr_to.set(f"{to:g}")))
-        self._panel_help(p, "For a subtitle that drifts more and more: it was timed for another frame rate "
-                            "(PAL 25 fps against film 23.976 fps). Times are scaled from 0:00.").pack(
+        self._panel_help(p, t_('scale_panel.for_a_subtitle_that_drifts_more')).pack(
             fill="x", pady=(6, 0))
         return p
 
@@ -4272,7 +5876,7 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         g = tk.Frame(p, bg=C["bg_card"])
         g.pack(fill="x")
-        for col, txt in enumerate(("", "Block #", "Now", "Correct time", "")):
+        for col, txt in enumerate(("", t_('two_point_panel.block'), t_('sync_tab.now'), t_('two_point_panel.correct_time'), "")):
             tk.Label(g, text=txt, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"],
                      anchor="w").grid(row=0, column=col, sticky="w", padx=(0, 10))
         self._tp = {}
@@ -4291,8 +5895,7 @@ class App(tk.Tk):
             self._tp[key] = {"block": blk, "correct": correct, "now": now, "words": words, "entry": ec}
             blk.trace_add("write", lambda *_, k=key: self._tp_block_changed(k))
             correct.trace_add("write", lambda *_: self._sync_recompute())
-        self._panel_help(p, "Pick a line near the start and one near the end, and type when each is really "
-                            "spoken (HH:MM:SS,mmm or seconds). Fixes offset and speed together.").pack(
+        self._panel_help(p, t_('two_point_panel.pick_a_line_near_the_start')).pack(
             fill="x", pady=(6, 0))
         return p
 
@@ -4302,29 +5905,28 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
-        tk.Label(row, text="Reference", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
-        self._ref_label = tk.Label(row, text="none chosen", font=FONTS["small"], fg=C["text_dim"], bg=C["bg_input"],
+        tk.Label(row, text=t_('auto_panel.reference'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        self._ref_label = tk.Label(row, text=t_('auto_panel.none_chosen'), font=FONTS["small"], fg=C["text_dim"], bg=C["bg_input"],
                                    anchor="w", padx=8, pady=2, highlightbackground=C["border"], highlightthickness=1)
         self._ref_label.pack(side="left", fill="x", expand=True, padx=(8, 6))
-        self._ref_tip = Tooltip(self._ref_label, "A subtitle of the same film that is in sync with your video.")
-        self._flat_btn(row, "Choose…", self._choose_reference, padx=10, pady=2).pack(side="left")
+        self._ref_tip = Tooltip(self._ref_label, t_('auto_panel.a_subtitle_of_the_same_film'))
+        self._flat_btn(row, t_('auto_panel.choose'), self._choose_reference, padx=10, pady=2).pack(side="left")
         row2 = tk.Frame(p, bg=C["bg_card"])
         row2.pack(fill="x", pady=(8, 0))
-        self._check_cuts = tk.Checkbutton(row2, text="Look for cuts (another version of the film)",
+        self._check_cuts = tk.Checkbutton(row2, text=t_('auto_panel.look_for_cuts_another_version_of'),
                                           variable=self._detect_cuts, font=FONTS["tiny"], fg=C["text"],
                                           bg=C["bg_card"], activebackground=C["bg_card"], selectcolor=C["bg_input"],
                                           activeforeground=C["text"], highlightthickness=0, bd=0)
         self._check_cuts.pack(side="left")
-        self._sync_cancel_link = self._link(row2, "Cancel", self._sync_cancel_job)
+        self._sync_cancel_link = self._link(row2, t_('auto_panel.cancel'), self._sync_cancel_job)
         self._sync_prog = ttk.Progressbar(row2, style="P.Horizontal.TProgressbar", length=self.px(140),
                                           mode="determinate", maximum=1.0)
         self._sync_prog_label = tk.Label(row2, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"])
-        self._analyse_btn = self._flat_btn(row2, "Analyse", self._sync_analyse, padx=14, pady=3)
+        self._analyse_btn = self._flat_btn(row2, t_('auto_panel.analyse'), self._sync_analyse, padx=14, pady=3)
         self._analyse_btn.pack(side="right")
-        self._panel_help(p, "Any language works: only the timing is compared (when text is on screen). The "
-                            "reference must be in sync with your video.").pack(fill="x", pady=(6, 0))
+        self._panel_help(p, t_('auto_panel.any_language_works_only_the_timing')).pack(fill="x", pady=(6, 0))
         self._refcheck_row = tk.Frame(p, bg=C["bg_card"])
-        self._refcheck_link = self._link(self._refcheck_row, "Check the reference against the video's audio",
+        self._refcheck_link = self._link(self._refcheck_row, t_('auto_panel.check_the_reference_against_the_video'),
                                          self._check_reference_audio)
         self._refcheck_link.pack(side="left")
         self._refcheck_note = tk.Label(self._refcheck_row, text="", font=FONTS["tiny"], fg=C["text_dim"],
@@ -4338,10 +5940,9 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
-        self._flat_btn(row, "Choose a video…", lambda: self._open_video(None, "reference"), padx=14,
+        self._flat_btn(row, t_('convert_tab.choose_a_video'), lambda: self._open_video(None, "reference"), padx=14,
                        pady=3).pack(side="left")
-        self._panel_help(p, "Many MKV files carry subtitles that are in sync with their video. Pick one of its text "
-                            "tracks (any language) as the reference; then Analyse.").pack(fill="x", pady=(6, 0))
+        self._panel_help(p, t_('track_panel.many_mkv_files_carry_subtitles_that')).pack(fill="x", pady=(6, 0))
         return p
 
     def _build_video_panel(self, host):
@@ -4350,24 +5951,24 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
-        tk.Label(row, text="Video", font=FONTS["small"], fg=C["text"], bg=C["bg_card"], width=9,
+        tk.Label(row, text=t_('video_panel.video'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"], width=9,
                  anchor="w").pack(side="left")
-        self._video_label = tk.Label(row, text="none chosen", font=FONTS["small"], fg=C["text_dim"],
+        self._video_label = tk.Label(row, text=t_('auto_panel.none_chosen'), font=FONTS["small"], fg=C["text_dim"],
                                      bg=C["bg_input"], anchor="w", padx=8, pady=2, highlightbackground=C["border"],
                                      highlightthickness=1)
         self._video_label.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._video_tip = Tooltip(self._video_label, "The video this subtitle belongs to (MKV, MP4, AVI…).")
-        self._flat_btn(row, "Choose…", self._choose_video, padx=10, pady=2).pack(side="left")
+        self._video_tip = Tooltip(self._video_label, t_('video_panel.the_video_this_subtitle_belongs_to'))
+        self._flat_btn(row, t_('auto_panel.choose'), self._choose_video, padx=10, pady=2).pack(side="left")
         row2 = tk.Frame(p, bg=C["bg_card"])
         row2.pack(fill="x", pady=(6, 0))
-        tk.Label(row2, text="Audio", font=FONTS["small"], fg=C["text"], bg=C["bg_card"], width=9,
+        tk.Label(row2, text=t_('video_panel.audio'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"], width=9,
                  anchor="w").pack(side="left")
         self._audio_var = tk.StringVar()
         self._audio_combo = ttk.Combobox(row2, textvariable=self._audio_var, state="readonly",
                                          style="Lang.TCombobox", font=FONTS["small"], width=46)
         self._audio_combo.pack(side="left")
         _no_wheel(self._audio_combo)
-        self._video_analyse_btn = self._flat_btn(row2, "Analyse", self._video_analyse, padx=14, pady=3)
+        self._video_analyse_btn = self._flat_btn(row2, t_('auto_panel.analyse'), self._video_analyse, padx=14, pady=3)
         self._video_analyse_btn.pack(side="right")
         self._video_prog_row = tk.Frame(p, bg=C["bg_card"])
         self._video_prog_label = tk.Label(self._video_prog_row, text="", font=FONTS["tiny"], fg=C["text_dim"],
@@ -4376,10 +5977,13 @@ class App(tk.Tk):
         self._video_prog = ttk.Progressbar(self._video_prog_row, style="P.Horizontal.TProgressbar",
                                            length=self.px(200), mode="determinate", maximum=1.0)
         self._video_prog.pack(side="left", padx=(8, 0))
-        self._link(self._video_prog_row, "Cancel", self._sync_cancel_job).pack(side="left", padx=(8, 0))
-        self._panel_help(p, "Finds where people speak in the audio and matches the subtitle to it. Reading the "
-                            "audio takes a while (about a minute for a film); it is kept for the next time. Music "
-                            "and noise lower the confidence.").pack(fill="x", pady=(6, 0))
+        self._link(self._video_prog_row, t_('auto_panel.cancel'), self._sync_cancel_job).pack(side="left", padx=(8, 0))
+        self._sy1_audio_only = tk.BooleanVar(value=False)                  # v0.10.1 (SY1)
+        tk.Checkbutton(p, text=t_('video_panel.use_the_audio_even_when_the'),
+                       variable=self._sy1_audio_only, font=FONTS["tiny"], fg=C["text"], bg=C["bg_card"],
+                       selectcolor=C["bg_input"], activebackground=C["bg_card"], activeforeground=C["text"],
+                       anchor="w").pack(fill="x", pady=(6, 0))
+        self._panel_help(p, t_('video_panel.if_the_video_carries_a_text')).pack(fill="x", pady=(6, 0))
         return p
 
     def _build_folder_panel(self, host):
@@ -4387,12 +5991,11 @@ class App(tk.Tk):
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x")
-        self._folder_btn = self._flat_btn(row, "Choose a folder…", self._check_folder, padx=14, pady=3)
+        self._folder_btn = self._flat_btn(row, t_('convert_tab.choose_a_folder'), self._check_folder, padx=14, pady=3)
         self._folder_btn.pack(side="left")
         self._folder_status = tk.Label(row, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"])
         self._folder_status.pack(side="left", padx=(10, 0))
-        self._panel_help(p, "Every subtitle in the folder is compared with the loaded subtitle, which must be in "
-                            "sync with the video. Nothing is changed; the result is a table you can copy or save.").pack(
+        self._panel_help(p, t_('folder_panel.every_subtitle_in_the_folder_is')).pack(
             fill="x", pady=(6, 0))
         return p
 
@@ -4476,9 +6079,9 @@ class App(tk.Tk):
                 p.pack_forget()
         if not ready:
             label = next(m[2] for m in SYNC_METHODS if m[1] == key)
-            self._later_label.configure(text=f"{label}: built in a later step of v0.10.0. Use Fine-tune for now.")
+            self._later_label.configure(text=t_('select_sync_method.label_built_in_a_later_step', label=label))
         if key in ("auto_sub", "check"):
-            self._analyse_btn.configure(text="Check" if key == "check" else "Analyse")
+            self._analyse_btn.configure(text=t_('select_sync_method.check') if key == "check" else t_('auto_panel.analyse'))
             self._check_cuts.configure(state="normal")
             if self._video_path:
                 self._refcheck_row.pack(fill="x", pady=(4, 0))
@@ -4497,7 +6100,7 @@ class App(tk.Tk):
             if m == "scale":
                 f, to = float(self._fr_from.get().replace(",", ".")), float(self._fr_to.get().replace(",", "."))
                 if not (10 <= f <= 120 and 10 <= to <= 120):
-                    return None, "Frame rates go from 10 to 120 fps."
+                    return None, t_('sync_build_map.frame_rates_go_from_10_to')
                 return srt_sync.map_scale(srt_sync.fps_ratio(f, to)), ""
             if m in ("auto_sub", "auto_video"):
                 a = self._auto_valid(m)
@@ -4509,13 +6112,13 @@ class App(tk.Tk):
                 for key in ("a", "b"):
                     i = self._tp_index(key)
                     if i is None:
-                        return None, f"Block {key.upper()}: type the number of a block in this subtitle."
+                        return None, t_('sync_build_map.block_p0_type_the_number_of', p0=key.upper())
                     old = timestamp_ms(self.source_blocks[i]["timestamp"])[0]
                     pts.append((old, srt_sync.to_ms(self._tp[key]["correct"].get())))
                 return srt_sync.map_two_point(*pts), ""
         except ValueError as e:
             msg = str(e)
-            return None, ("Type a number of seconds (−2.35) or a time (00:01:02,350)." if msg.startswith("not a")
+            return None, (t_('sync_build_map.type_a_number_of_seconds_2') if msg.startswith("not a")
                           else msg[:1].upper() + msg[1:] + ".")
         return None, ""
 
@@ -4578,9 +6181,9 @@ class App(tk.Tk):
         a = self._auto
         if a is None or a["blocks"] is not self.source_blocks:
             return None
-        if method == "auto_video" and a.get("kind") != "video":
+        if method == "auto_video" and a.get("kind") not in ("video", "video_track"):
             return None
-        if method in ("auto_sub", "check") and a.get("kind") == "video":
+        if method in ("auto_sub", "check") and a.get("kind") in ("video", "video_track"):
             return None
         return a
 
@@ -4591,14 +6194,18 @@ class App(tk.Tk):
         if not self.source_blocks:
             return
         a = self._auto_valid(self._sync_method) if self._sync_method in ("auto_sub", "check", "auto_video") else None
+        dec = srt_i18n.number_marks()[0]          # UI1: the tiles use the region's decimal mark
+
+        def off_s(ms):
+            return srt_sync.fmt_offset(ms).replace(".", dec)
         if a is not None:
             res = a["res"]
-            f["offset"].configure(text=srt_sync.fmt_offset(-res.offset_ms))     # how far off it is now
-            f["speed"].configure(text=f"{res.ratio:.4f}")
-            f["cuts"].configure(text="none" if len(res.segments) == 1 else
+            f["offset"].configure(text=off_s(-res.offset_ms))     # how far off it is now
+            f["speed"].configure(text=num(res.ratio, ".4f"))
+            f["cuts"].configure(text=t_('left.none') if len(res.segments) == 1 else
                                 (f"{len(res.segments) - 1}" if res.status == "cut" else
-                                 f"{len(res.segments)} sections"))
-            f["match"].configure(text=f"{res.overlap_before:.2f} → {res.overlap_after:.2f}")
+                                 t_('sync_facts.p0_sections', p0=len(res.segments))))
+            f["match"].configure(text=f"{num(res.overlap_before, '.2f')} → {num(res.overlap_after, '.2f')}")
             f["unmatched"].configure(text=f"{len(res.unmatched)}")
             return
         if self._sync_method in ("check", "folder", "auto_sub", "auto_video"):
@@ -4609,15 +6216,15 @@ class App(tk.Tk):
             if status:
                 f["offset"].configure(text=status.replace("synced: ", ""), fg=COLORS["chip_ok_fg"])
             else:
-                f["offset"].configure(text="0.000 s")
-            f["speed"].configure(text="1.0000")
-            f["cuts"].configure(text="none")
+                f["offset"].configure(text=off_s(0))
+            f["speed"].configure(text=num(1.0, ".4f"))
+            f["cuts"].configure(text=t_('left.none'))
             return
         idx = srt_sync.dialogue_indexes(self.source_blocks)
         t0 = timestamp_ms(self.source_blocks[idx[0]]["timestamp"])[0] if idx else 0
-        f["offset"].configure(text=srt_sync.fmt_offset(tmap.offset_at(t0)))
-        f["speed"].configure(text=f"{tmap.ratio:.4f}")
-        f["cuts"].configure(text="none" if tmap.is_linear else str(len(tmap.segments) - 1))
+        f["offset"].configure(text=off_s(tmap.offset_at(t0)))
+        f["speed"].configure(text=num(tmap.ratio, ".4f"))
+        f["cuts"].configure(text=t_('left.none') if tmap.is_linear else str(len(tmap.segments) - 1))
 
     def _wrap_verdict(self):
         """Wrap the verdict text to the box, leaving room for the Fix-it button when it shows."""
@@ -4656,32 +6263,30 @@ class App(tk.Tk):
                 lbl = tk.Label(r, text="• " + hint["text"], font=FONTS["tiny"], fg=C["text"], bg=bg, anchor="w",
                                justify="left", wraplength=max(240, self._sv_box.winfo_width() - self.px(140)))
                 lbl.pack(side="left", fill="x", expand=True)
-                self._link(r, "Try it", lambda hint=hint: self._try_hint(hint), bg=bg).pack(side="right", padx=(8, 0))
+                self._link(r, t_('set_verdict.try_it'), lambda hint=hint: self._try_hint(hint), bg=bg).pack(side="right", padx=(8, 0))
         else:
             h.grid_forget()
 
     def _update_sync_verdict(self):
         if not self.source_blocks:
-            self._set_verdict("No subtitle loaded", "Open a subtitle first; then check or fix its timing here.")
+            self._set_verdict(t_('left.no_subtitle_loaded'), t_('sync_verdict.open_a_subtitle_first_then_check'))
             return
         m = self._sync_method
         if not self._sync_items[m][3]:
             label = next(x[2] for x in SYNC_METHODS if x[1] == m)
-            self._set_verdict(f"{label}: not ready yet", "This method comes in a later step of v0.10.0.")
+            self._set_verdict(t_('sync_verdict.label_not_ready_yet', label=label), t_('sync_verdict.this_method_comes_in_a_later'))
             return
         if m in ("auto_sub", "check", "auto_video"):
             self._auto_verdict(m)
             return
         if m == "auto_track":
-            self._set_verdict("Track in a video", "Choose a video with subtitles inside; its track becomes the "
-                              "reference of To another subtitle.")
+            self._set_verdict(t_('sync_verdict.track_in_a_video'), t_('sync_verdict.choose_a_video_with_subtitles_inside'))
             return
         if m == "folder":
-            self._set_verdict("Check a folder", "Choose a folder: each subtitle in it is compared with the loaded "
-                              "subtitle, and you get one table with the status of each.")
+            self._set_verdict(t_('sync_verdict.check_a_folder'), t_('sync_verdict.choose_a_folder_each_subtitle_in'))
             return
         if self._sync_error:
-            self._set_verdict("Cannot use these values", self._sync_error, "bad")
+            self._set_verdict(t_('sync_verdict.cannot_use_these_values'), self._sync_error, "bad")
             return
         tmap, res = self._sync_pending
         if tmap.is_identity:
@@ -4689,80 +6294,73 @@ class App(tk.Tk):
             status = sync_status_text(self.doc)
             if status:
                 self._set_verdict(f"✓ {status[0].upper()}{status[1:]}",
-                                  "The loaded subtitle has the new times. Translate it, or Save synced copy… to "
-                                  "write it. Undo sync restores the original times. A new value here is applied "
-                                  "on top.", "ok", hints)
+                                  t_('sync_verdict.the_loaded_subtitle_has_the_new'), "ok", hints)
             else:
-                self._set_verdict("No change yet", "Type a value; the preview shows the new times. "
-                                  + ("Hints from the subtitle alone:" if hints else
-                                     "No reference is chosen and the subtitle itself shows no clear problem."),
+                self._set_verdict(t_('sync_verdict.no_change_yet'), t_('sync_verdict.type_a_value_the_preview_shows')
+                                  + (t_('sync_verdict.hints_from_the_subtitle_alone') if hints else
+                                     t_('sync_verdict.no_reference_is_chosen_and_the')),
                                   "", hints)
             return
-        parts = [f"{res.moved:,} of {len(self.source_blocks):,} blocks move."]
+        parts = [t_('sync_verdict.p0_of_p1_blocks_move', p0=res.moved, p1=len(self.source_blocks))]
         if res.dropped:
-            parts.append(f"{len(res.dropped)} block(s) would end before 0:00 and are dropped.")
+            parts.append(t_('sync_verdict.p0_block_s_would_end_before', p0=len(res.dropped)))
         if res.clamped:
-            parts.append(f"{len(res.clamped)} block(s) start at 0:00 (clamped).")
-        parts.append("Apply gives the loaded subtitle these times; Save synced copy… writes a file.")
+            parts.append(t_('sync_verdict.p0_block_s_start_at_0', p0=len(res.clamped)))
+        parts.append(t_('sync_verdict.apply_gives_the_loaded_subtitle_these'))
         self._set_verdict(tmap.label, " ".join(parts), "warn" if res.dropped else "info")
 
     def _auto_verdict(self, m):
         if self._sync_job is not None:
             if m == "auto_video":
-                self._set_verdict("Analysing…", "Reading the audio and finding the speech; then the subtitle is "
-                                  "matched to it.", "info")
+                self._set_verdict(t_('auto_verdict.analysing'), t_('auto_verdict.reading_the_audio_and_finding_the'), "info")
             else:
-                self._set_verdict("Analysing…", "Comparing the timing of the two subtitles. This takes a few "
-                                  "seconds.", "info")
+                self._set_verdict(t_('auto_verdict.analysing'), t_('auto_verdict.comparing_the_timing_of_the_two'), "info")
             return
         a = self._auto_valid(m)
         if a is None:
             status = sync_status_text(self.doc)
             if status:
                 self._set_verdict(f"✓ {status[0].upper()}{status[1:]}",
-                                  "The loaded subtitle has the new times. Translate it, or Save synced copy… to write "
-                                  "it. Undo sync restores the original times.", "ok")
+                                  t_('auto_verdict.the_loaded_subtitle_has_the_new'), "ok")
             elif m == "auto_video":
-                self._set_verdict("Ready to compare" if self._video_path else "Choose the video",
-                                  f"Video: {Path(self._video_path).name}. Press Analyse." if self._video_path else
-                                  "The video this subtitle belongs to; its audio is compared with the subtitle.", "")
+                self._set_verdict(t_('auto_verdict.ready_to_compare') if self._video_path else t_('auto_verdict.choose_the_video'),
+                                  t_('auto_verdict.video_p0_press_analyse', p0=Path(self._video_path).name) if self._video_path else
+                                  t_('auto_verdict.the_video_this_subtitle_belongs_to'), "")
             elif self._ref_path:
-                self._set_verdict("Ready to compare", f"Reference: {Path(self._ref_path).name}. Press "
-                                  f"{'Check' if m == 'check' else 'Analyse'}.", "")
+                self._set_verdict(t_('auto_verdict.ready_to_compare'), t_('auto_verdict.reference_p0_press_p1', p0=Path(self._ref_path).name, p1=t_('auto_panel.check') if m == 'check' else t_('auto_panel.analyse')), "")
             else:
-                self._set_verdict("Choose a reference", "A subtitle of the same film that is in sync with your video, "
-                                  "in any language (another language works as well as your own).", "")
+                self._set_verdict(t_('auto_verdict.choose_a_reference'), t_('auto_verdict.a_subtitle_of_the_same_film'), "")
             return
-        res, name = a["res"], (Path(a["ref_path"]).name if a.get("kind") == "video" else self._ref_name(a["ref_path"]))
-        conf = f"Confidence {res.confidence:.2f}."
-        what_ref = "the speech in its audio" if a.get("kind") == "video" else "timing only"
+        res, name = a["res"], (Path(a["ref_path"]).name if a.get("kind") in ("video", "video_track")
+                               else self._ref_name(a["ref_path"]))
+        conf = t_('auto_verdict.confidence_p0_2f', p0=res.confidence)
+        what_ref = (t_('auto_verdict.the_speech_in_its_audio') if a.get("kind") == "video" else      # v0.10.1 (SY1)
+                    t_('auto_verdict.p0_timing_only', p0=a.get('track_label', t_('auto_verdict.its_subtitle_track'))) if a.get("kind") == "video_track"
+                    else t_('auto_verdict.timing_only'))
         if res.status == "cut":
-            what = f"{len(res.segments)} parts; " + (f"{len(res.ref_gaps)} stretch(es) of the reference have no "
-                                                    "line here (scenes not in this version)." if res.ref_gaps else "")
+            what = f"{len(res.segments)} parts; " + (t_('auto_verdict.p0_stretch_es_of_the_reference', p0=len(res.ref_gaps)) if res.ref_gaps else "")
         elif res.status == "uneven" and len(res.segments) > 1:
-            what = f"{len(res.segments)} sections with slightly different offsets."
+            what = t_('auto_verdict.p0_sections_with_slightly_different_offsets', p0=len(res.segments))
         elif res.status == "cannot_tell":
-            what = "The two subtitles have too little timing in common: probably not the same film, or not the " \
-                   "same version. Nothing is changed."
+            what = t_('auto_verdict.the_two_subtitles_have_too_little')
         else:
-            what = ("Same speed" if abs(res.ratio - 1) < 1e-6 else srt_sync.describe_ratio(res.ratio)) + \
-                   (", no cuts found." if len(res.segments) == 1 else ".")
+            what = (t_('auto_verdict.same_speed') if abs(res.ratio - 1) < 1e-6 else srt_sync.describe_ratio(res.ratio)) + \
+                   (t_('auto_verdict.no_cuts_found') if len(res.segments) == 1 else ".")
         if res.status == "cut" and a.get("kind") == "video" and res.ref_gaps:
-            what = f"{len(res.segments)} parts; {len(res.ref_gaps)} stretch(es) of speech have no subtitle " \
-                   "(scenes not in this version)."
-        sub = f"Compared with “{name}” ({what_ref}). {what} {conf}"
+            what = t_('auto_verdict.p0_parts_p1_stretch_es_of', p0=len(res.segments), p1=len(res.ref_gaps))
+        sub = t_('auto_verdict.compared_with_name_what_ref_what', name=name, what_ref=what_ref, what=what, conf=conf)
         if res.low_confidence and res.status != "cannot_tell":
-            sub += " Low confidence — check the preview before applying."
+            sub += t_('auto_verdict.low_confidence_check_the_preview_before')
         kind = {"in_sync": "ok", "cannot_tell": "", "cut": "bad"}.get(res.status, "warn")
         title = res.status_text()
         if res.status == "in_sync":
-            self._set_verdict(title, f"Compared with “{name}” ({what_ref}). Nothing to change. {conf}", "ok")
+            self._set_verdict(title, t_('auto_verdict.compared_with_name_what_ref_nothing', name=name, what_ref=what_ref, conf=conf), "ok")
             return
         if res.status == "cannot_tell":
             self._set_verdict(title, sub, kind)
             return
         if m == "check":
-            btn = ("Fix it…", lambda: self._select_sync_method("auto_sub"), True)
+            btn = (t_('auto_verdict.fix_it'), lambda: self._select_sync_method("auto_sub"), True)
         else:
             btn = (res.fix_label(), self._sync_apply, not self.is_translating)
         self._set_verdict(title, sub, kind, button=btn)
@@ -4795,7 +6393,7 @@ class App(tk.Tk):
             return
         pad = self.px(10)
         if not self.source_blocks:
-            cv.create_text(w // 2, h // 2, text="The timing of the subtitle shows here", fill=C["text_dim"],
+            cv.create_text(w // 2, h // 2, text=t_('draw_timeline.the_timing_of_the_subtitle_shows'), fill=C["text_dim"],
                            font=FONTS["tiny"])
             return
         res = self._sync_pending[1] if self._sync_pending else None
@@ -4808,11 +6406,12 @@ class App(tk.Tk):
             else None
         if a is not None:                      # reference, this subtitle now, and after the fix
             lanes = [(a["ref_times"], C["accent"]), (old, C["warning"]), (new, C["success"])]
-            title = ("Speech (blue)" if a.get("kind") == "video" else "Reference (blue)") + \
-                ", this subtitle now (amber) and after the fix (green), 2 minutes"
+            title = (t_('draw_timeline.speech_blue') if a.get("kind") == "video" else t_('draw_timeline.video_s_track_blue')
+                     if a.get("kind") == "video_track" else t_('draw_timeline.reference_blue')) + \
+                t_('draw_timeline.this_subtitle_now_amber_and_after')
         else:
             lanes = [(old, C["warning"]), (new, C["accent"])]
-            title = "Now (amber) and after the change (blue), 2 minutes"
+            title = t_('draw_timeline.now_amber_and_after_the_change')
         lane_h = self.px(12) if len(lanes) == 2 else self.px(9)
         y1 = self.px(20)
         ys = [y1 + k * (lane_h + self.px(4 if len(lanes) == 3 else 6)) for k in range(len(lanes))]
@@ -4833,7 +6432,7 @@ class App(tk.Tk):
         cv.create_text(w // 2, self.px(10), text=title, fill=C["text_dim"], font=FONTS["tiny"])
         moved = res is not None and not self._sync_pending[0].is_identity
         cv.create_text(w // 2, y2 + lane_h + self.px(10),
-                       text="the bars move with the change" if moved else "no change: both lanes are the same",
+                       text=t_('draw_timeline.the_bars_move_with_the_change') if moved else t_('draw_timeline.no_change_both_lanes_are_the'),
                        fill=C["text_dim"], font=FONTS["tiny"])
 
     def _update_sync_buttons(self):
@@ -4844,6 +6443,11 @@ class App(tk.Tk):
         self._sync_save_btn.configure(state="normal" if synced and not busy else "disabled")
         self._sync_undo_btn.configure(state="normal" if self._sync_snapshot is not None and not busy else "disabled")
         self._sync_report_btn.configure(state="normal" if self._sync_info else "disabled")
+        sync_running = getattr(self, "_sync_job", None) is not None       # v0.10.1 (PG1): sync, check, folder
+        if sync_running and "sync" not in self._jobs:
+            self._job_start("sync", self.TAB_SYNC)
+        elif not sync_running and "sync" in self._jobs:
+            self._job_end("sync")
         if hasattr(self, "_analyse_btn"):
             running = self._sync_job is not None
             self._analyse_btn.configure(state="disabled" if running or busy or not self.source_blocks else "normal")
@@ -4871,7 +6475,7 @@ class App(tk.Tk):
         if status:
             self._sync_row_chip.configure(text="✓ " + status, fg=C["chip_ok_fg"], bg=C["chip_ok_bg"],
                                           highlightbackground=C["chip_ok_bd"])
-            self._sync_row_link.configure(text="Details…")
+            self._sync_row_link.configure(text=t_('left.sync'))
         elif chk:
             text, kind = sync_check_chip(chk[0], chk[1])
             fg, bg, bd = {"ok": (C["chip_ok_fg"], C["chip_ok_bg"], C["chip_ok_bd"]),
@@ -4879,18 +6483,22 @@ class App(tk.Tk):
                           "bad": (C["error"], C["chip_bad_bg"], C["chip_bad_bd"])}.get(
                 kind, (C["text_dim"], C["bg_input"], C["border"]))
             self._sync_row_chip.configure(text=text, fg=fg, bg=bg, highlightbackground=bd)
-            self._sync_row_link.configure(text="Details" if kind in ("ok", "") else "Fix…")
+            self._sync_row_link.configure(text=t_('left.sync'))
         else:
-            self._sync_row_chip.configure(text="not checked", fg=C["text_dim"], bg=C["bg_input"],
+            self._sync_row_chip.configure(text=t_('sync_row.not_checked'), fg=C["text_dim"], bg=C["bg_input"],
                                           highlightbackground=C["border"])
-            self._sync_row_link.configure(text="Sync…")
+            self._sync_row_link.configure(text=t_('left.sync'))
+        self._update_stats()                 # v0.10.1 (LY1): a sync changes the times, so the numbers too
+        self._update_linked()
+        self._update_overview()
+        self._update_fix_tab()               # Undo of Fix all is no longer safe after a sync
 
     def _open_sync_tab(self):
         if self.source_blocks:
             self.notebook.select(self.TAB_SYNC)
             a = self._auto_valid()
             if a is not None and self._sync_method not in ("auto_sub", "check", "auto_video"):
-                self._select_sync_method("auto_video" if a.get("kind") == "video" else "auto_sub")
+                self._select_sync_method("auto_video" if a.get("kind") in ("video", "video_track") else "auto_sub")
 
     # ── automatic sync (S2) ──────────────────────────────────────────
 
@@ -4900,14 +6508,15 @@ class App(tk.Tk):
 
     def _set_reference(self, path: str):
         self._ref_path = path or ""
+        self._update_linked()                # v0.10.1 (LY1): LINKED FILES on the left
         if hasattr(self, "_ref_label"):
-            self._ref_label.configure(text=middle_ellipsis(self._ref_name(path), 60) if path else "none chosen",
+            self._ref_label.configure(text=middle_ellipsis(self._ref_name(path), 60) if path else t_('auto_panel.none_chosen'),
                                       fg=COLORS["text"] if path else COLORS["text_dim"])
-            self._ref_tip.text = path or "A subtitle of the same film that is in sync with your video."
+            self._ref_tip.text = path or t_('auto_panel.a_subtitle_of_the_same_film')
 
     def _choose_reference(self):
         start = Path(self._ref_path or self.input_path or ".").parent
-        path = filedialog.askopenfilename(title="Reference subtitle (in sync with the video), or a video with one inside",
+        path = filedialog.askopenfilename(title=t_('choose_reference.reference_subtitle_in_sync_with_the'),
                                           initialdir=str(start), filetypes=OPEN_ANY_FILETYPES)
         if path and Path(path).suffix.lower() in OPEN_VIDEO_EXTS:
             self._open_video(path, "reference")
@@ -4932,22 +6541,20 @@ class App(tk.Tk):
                 return
         if same_file(self._ref_path, self.input_path):
             if not quiet:
-                messagebox.showwarning("Reference", "The reference is the loaded subtitle itself. Choose another "
-                                                    "subtitle of the same film.", parent=self)
+                messagebox.showwarning(t_('auto_panel.reference'), t_('sync_analyse.the_reference_is_the_loaded_subtitle'), parent=self)
             return
         if not _has_numpy():
             if not quiet:
-                messagebox.showwarning("Package missing", "Sync to another subtitle needs the numpy package:\n"
-                                                          "python -m pip install numpy", parent=self)
+                messagebox.showwarning(t_('sync_analyse.package_missing'), t_('sync_analyse.sync_to_another_subtitle_needs_the'), parent=self)
             return
         if quiet:
             try:
                 ref = load_subtitle(self._ref_path)
             except Exception as e:
-                self._log(f"Sync check skipped: cannot read {Path(self._ref_path).name} ({e})", "warn")
+                self._log(t_('sync_analyse.sync_check_skipped_cannot_read_p0', p0=Path(self._ref_path).name, e=e), "warn")
                 return
         else:
-            ref = self._read_doc(self._ref_path, "the reference")
+            ref = self._read_doc(self._ref_path, t_('check_reference_audio.the_reference'))
             if not ref:
                 return
         blocks, path, cuts = self.source_blocks, self._ref_path, self._detect_cuts.get()
@@ -4956,7 +6563,7 @@ class App(tk.Tk):
         token = object()
         self._sync_job, self._sync_cancel = token, False
         self._sync_prog["value"] = 0
-        self._sync_prog_label.configure(text="Starting…")
+        self._sync_prog_label.configure(text=t_('sync_analyse.starting'))
         self._sync_recompute()
 
         def progress(frac, text):
@@ -4986,11 +6593,11 @@ class App(tk.Tk):
         self._sync_job = None
         name = self._ref_name(path)
         if error == "cancelled":
-            self._log("Sync analysis cancelled.", "info")
+            self._log(t_('sync_done.sync_analysis_cancelled'), "info")
         elif error:
-            self._log(f"Sync analysis failed: {error}", "error")
+            self._log(t_('sync_done.sync_analysis_failed_error', error=error), "error")
             if not quiet:
-                messagebox.showerror("Sync", f"The analysis failed:\n{error}", parent=self)
+                messagebox.showerror(t_('sync_done.sync'), t_('sync_done.the_analysis_failed_error', error=error), parent=self)
         elif blocks is self.source_blocks:
             times = [timestamp_ms(b["timestamp"]) for b in ref.blocks]
             order = sorted(range(len(times)), key=lambda i: times[i][0])
@@ -4998,9 +6605,7 @@ class App(tk.Tk):
                           "ref_times": [times[i] for i in order], "ref_starts": [times[i][0] for i in order],
                           "blocks": blocks, "ref_label": ref.label}
             self._sync_check = (res, name, blocks)
-            self._log(f"Sync check{' (on load)' if quiet else ''}: {res.status_text(name)} — confidence "
-                      f"{res.confidence:.2f}, overlap {res.overlap_before:.2f} → {res.overlap_after:.2f} "
-                      f"({res.elapsed:.1f} s)", "success" if res.status == "in_sync" else "warn")
+            self._log(t_('sync_done.sync_check_p0_p1_confidence_p2', p0=t_('sync_done.on_load') if quiet else '',p1=res.status_text(name), p2=res.confidence, p3=res.overlap_before, p4=res.overlap_after, p5=res.elapsed), "success" if res.status == "in_sync" else "warn")
             self._prefill_fine_tune(res)
         self._update_sync_row()
         self._sync_recompute()
@@ -5038,37 +6643,40 @@ class App(tk.Tk):
     # ── subtitles inside a video (S5) ─────────────────────────────────
 
     def _from_video(self):
-        self._open_video(None, "source")
+        """v0.10.1 (CV1): 'Sub from video…' opens Convert / Extract in Extract mode and asks for the video."""
+        self.notebook.select(self.TAB_CONVERT)
+        self._cv_set_mode("extract")
+        self._cv_choose_video()
 
     def _open_video(self, video, purpose: str):
         """purpose 'source' (load a track as the subtitle) or 'reference' (a track as the sync reference)."""
         if purpose == "reference" and not self.source_blocks:
-            messagebox.showinfo("Track in a video", "Open the subtitle to sync first; then choose the video whose "
-                                                    "track is the reference.", parent=self)
+            messagebox.showinfo(t_('sync_verdict.track_in_a_video'), t_('open_video.open_the_subtitle_to_sync_first'), parent=self)
             return
         if video is None:
             start = Path(self._video_path or self.input_path or ".").parent
-            video = filedialog.askopenfilename(title="Video with subtitles inside", initialdir=str(start),
-                                               filetypes=[("Videos", " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)),
-                                                          ("All files", "*.*")])
+            video = filedialog.askopenfilename(title=t_('cv_choose_video.video_with_subtitles_inside'), initialdir=str(start),
+                                               filetypes=[(t_('choose_video_link.videos'), " ".join(f"*{e}" for e in OPEN_VIDEO_EXTS)),
+                                                          (t_('tables.all_files'), "*.*")])
             if not video:
                 return
-        self.ensure_ffmpeg("Taking a subtitle from a video", lambda ff: self._read_tracks(ff, video, purpose))
+        self.ensure_ffmpeg(t_('open_video.taking_a_subtitle_from_a_video'), lambda ff: self._read_tracks(ff, video, purpose))
 
     def _read_tracks(self, ff, video, purpose):
         C = COLORS
-        dlg = self._dialog("Reading the video", 480, 150)
+        dlg = self._dialog(t_('read_tracks.reading_the_video'), 480, 150)
         dlg.resizable(False, False)
-        tk.Label(dlg, text=f"Reading the subtitles of {middle_ellipsis(Path(video).name, 50)}…", font=FONTS["small"],
+        tk.Label(dlg, text=t_('read_tracks.reading_the_subtitles_of_p0', p0=middle_ellipsis(Path(video).name, 50)), font=FONTS["small"],
                  fg=C["text"], bg=C["bg_card"], anchor="w").pack(fill="x", padx=20, pady=(18, 8))
         bar = ttk.Progressbar(dlg, style="P.Horizontal.TProgressbar", mode="indeterminate")
         bar.pack(fill="x", padx=20)
         bar.start(12)
         stop = {"cancel": False}
-        self._flat_btn(dlg, "Cancel", lambda: stop.update(cancel=True), padx=16, pady=4).pack(
+        self._flat_btn(dlg, t_('auto_panel.cancel'), lambda: stop.update(cancel=True), padx=16, pady=4).pack(
             side="bottom", anchor="e", padx=20, pady=12)
         dlg.protocol("WM_DELETE_WINDOW", lambda: stop.update(cancel=True))
         self._tracks_dlg = dlg
+        self._job_start("tracks")                    # v0.10.1 (PG1): reading the video (length unknown)
 
         def work():
             try:
@@ -5091,12 +6699,13 @@ class App(tk.Tk):
                 self._post(lambda: done(None, err))
 
         def done(tracks, error):
+            self._job_end("tracks", ok=error in ("", "cancelled"))
             if dlg.winfo_exists():
                 dlg.destroy()
             if error == "cancelled":
                 return
             if error:
-                messagebox.showerror("Video", f"Cannot read the subtitles of {Path(video).name}:\n{error}",
+                messagebox.showerror(t_('video_panel.video'), t_('done.cannot_read_the_subtitles_of_p0', p0=Path(video).name, error=error),
                                      parent=self)
                 return
             self._show_track_picker(video, tracks, purpose)
@@ -5107,26 +6716,24 @@ class App(tk.Tk):
         text = [t for t in tracks if t["text"] and t.get("file")]
         if not text:
             pics = [t for t in tracks if not t["text"]]
-            messagebox.showinfo("No text subtitles", f"{name} has no text subtitles."
-                                + (f"\n\nIt has {len(pics)} picture subtitle(s) (PGS / VobSub): they need text "
-                                   "recognition (OCR), which is not supported." if pics else ""), parent=self)
+            messagebox.showinfo(t_('track_picker.no_text_subtitles'), t_('track_picker.name_has_no_text_subtitles', name=name)
+                                + (t_('track_picker.it_has_p0_picture_subtitle_s', p0=len(pics)) if pics else ""), parent=self)
             return
         best = best_track(tracks, self.source_lang.get() if purpose == "source" else "")
         if purpose == "source" and len(text) == 1 and len(tracks) == 1:
             self._use_track(video, text[0], "source")                  # one text track: no question
             return
         C = COLORS
-        dlg = self._dialog(f"Subtitles in {middle_ellipsis(name, 50)}", 860, 460)
+        dlg = self._dialog(t_('track_picker.subtitles_in_p0', p0=middle_ellipsis(name, 50)), 860, 460)
         dlg.minsize(self.px(620), self.px(320))
-        tk.Label(dlg, text="Pick a track. Picture subtitles (PGS / VobSub) are listed but need text recognition (OCR), "
-                           "which is not supported.", font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w",
+        tk.Label(dlg, text=t_('track_picker.pick_a_track_picture_subtitles_pgs'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w",
                  justify="left", wraplength=self.px(820)).pack(fill="x", padx=16, pady=(14, 6))
         br = tk.Frame(dlg, bg=C["bg_card"])
         br.pack(side="bottom", fill="x", padx=16, pady=12)
         fr = tk.Frame(dlg, bg=C["bg_card"])
         fr.pack(fill="both", expand=True, padx=16)
-        cols = (("n", 40, "#"), ("lang", 170, "Language"), ("title", 230, "Title"), ("fmt", 90, "Format"),
-                ("flags", 120, "Flags"), ("lines", 70, "Lines"))
+        cols = (("n", 40, "#"), ("lang", 170, t_('track_picker.language')), ("title", 230, t_('track_picker.title')), ("fmt", 90, t_('track_picker.format')),
+                ("flags", 120, t_('track_picker.flags')), ("lines", 70, t_('track_picker.lines')))
         tv = ttk.Treeview(fr, columns=[c for c, _, _ in cols], show="headings", style="Subs.Treeview",
                           selectmode="browse")
         for c, w, t in cols:
@@ -5138,11 +6745,11 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y")
         tv.pack(fill="both", expand=True)
         for k, t in enumerate(tracks):
-            lang = language_name(t["language"]) or t["language"] or "–"
+            lang = language_name_ui(t["language"]) or t["language"] or "–"
             flags = ", ".join(x for x, on in (("default", t["default"]), ("forced", t["forced"]), ("SDH", t["sdh"])) if on)
             fmt = (t["codec"] or "?").upper() if t["text"] else "picture"
             tv.insert("", "end", iid=str(k), values=(t["n"], lang, t["title"], fmt, flags,
-                                                    t.get("lines", "") if t["text"] else "OCR needed"),
+                                                    t.get("lines", "") if t["text"] else t_('track_picker.ocr_needed')),
                       tags=() if t["text"] and t.get("file") else ("pic",))
         if best >= 0:
             tv.selection_set(str(best))
@@ -5154,7 +6761,7 @@ class App(tk.Tk):
             sel = tv.selection()
             t = tracks[int(sel[0])] if sel else None
             if t is None or not t["text"] or not t.get("file"):
-                note.configure(text=t["note"] if t else "Pick a text track.", fg=C["warning"])
+                note.configure(text=t["note"] if t else t_('chosen.pick_a_text_track'), fg=C["warning"])
                 return None
             return t
 
@@ -5168,16 +6775,16 @@ class App(tk.Tk):
             dlg.destroy()
             self._use_track(video, t, what)
         primary = "reference" if purpose == "reference" else "source"
-        buttons = [("Save as file…", "save"), ("Use as sync reference", "reference"), ("Load and translate", "source")]
+        buttons = [(t_('track_picker.save_as_file'), "save"), (t_('track_picker.use_as_sync_reference'), "reference"), (t_('track_picker.load_and_translate'), "source")]
         if purpose == "reference":
-            buttons = [("Save as file…", "save"), ("Use as sync reference", "reference")]
-        self._flat_btn(br, "Cancel", dlg.destroy, dim=True, padx=14, pady=5).pack(side="right")
+            buttons = [(t_('track_picker.save_as_file'), "save"), (t_('track_picker.use_as_sync_reference'), "reference")]
+        self._flat_btn(br, t_('auto_panel.cancel'), dlg.destroy, dim=True, padx=14, pady=5).pack(side="right")
         for label, what in buttons:
             self._flat_btn(br, label, lambda w=what: act(w), primary=what == primary, padx=14, pady=5).pack(
                 side="right", padx=(0, 6))
         if not self.source_blocks:
             for w in br.winfo_children():
-                if isinstance(w, tk.Button) and w.cget("text") == "Use as sync reference":
+                if isinstance(w, tk.Button) and w.cget("text") == t_('track_picker.use_as_sync_reference'):
                     w.configure(state="disabled")
         tv.bind("<Double-Button-1>", lambda e: act(primary))
         self._track_dlg = dlg
@@ -5188,7 +6795,7 @@ class App(tk.Tk):
         if what == "source":
             self._load_source_file(track["file"], display=track_virtual_path(video, track),
                                    origin={"video": video, "track": track, "label": label})
-            self._log(f"Taken from the video: {label} (the video is not changed)", "info")
+            self._log(t_('use_track.taken_from_the_video_label_the', label=label), "info")
         else:
             if not hasattr(self, "_ref_names"):
                 self._ref_names = {}
@@ -5200,7 +6807,7 @@ class App(tk.Tk):
 
     def _save_track_as(self, video, track):
         target = Path(track_virtual_path(video, track))
-        out = filedialog.asksaveasfilename(title="Save the subtitle track", initialdir=str(target.parent),
+        out = filedialog.asksaveasfilename(title=t_('save_track_as.save_the_subtitle_track'), initialdir=str(target.parent),
                                            initialfile=target.name, defaultextension=target.suffix,
                                            filetypes=OPEN_FILETYPES)
         if not out:
@@ -5208,25 +6815,26 @@ class App(tk.Tk):
         try:
             if Path(out).exists():
                 bak = write_backup(out)
-                self._log(f"Backup written: {bak.name}", "info")
+                self._log(t_('save_track_as.backup_written_p0', p0=bak.name), "info")
             _atomic_write_bytes(Path(out), Path(track["file"]).read_bytes())
-            self._log(f"Track saved: {track_display(video, track)} → {out}", "success")
-            self.status_text.set(f"Track saved: {Path(out).name}")
+            self._log(t_('save_track_as.track_saved_p0_out', p0=track_display(video, track), out=out), "success")
+            self.status_text.set(t_('save_track_as.track_saved_p0', p0=Path(out).name))
         except Exception as e:
-            messagebox.showerror("Save failed", f"Could not save:\n{out}\n\n{e}", parent=self)
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e), parent=self)
 
     # ── sync to the video (S4) ───────────────────────────────────────
 
     def _set_video(self, path: str, probe: bool = True):
         self._video_path = path or ""
         self._video_probe, self._audio_streams = None, []
+        self._update_linked()                # v0.10.1 (LY1): LINKED FILES on the left
         if not hasattr(self, "_video_label"):
             return
-        self._video_label.configure(text=middle_ellipsis(Path(path).name, 60) if path else "none chosen",
+        self._video_label.configure(text=middle_ellipsis(Path(path).name, 60) if path else t_('auto_panel.none_chosen'),
                                     fg=COLORS["text"] if path else COLORS["text_dim"])
-        self._video_tip.text = path or "The video this subtitle belongs to (MKV, MP4, AVI…)."
+        self._video_tip.text = path or t_('video_panel.the_video_this_subtitle_belongs_to')
         self._audio_combo.configure(values=[])
-        self._audio_var.set("" if not path else "(read when you press Analyse)")
+        self._audio_var.set("" if not path else t_('set_video.read_when_you_press_analyse'))
         if path and probe:
             ff = self._ffmpeg()
             if ff:
@@ -5236,7 +6844,7 @@ class App(tk.Tk):
         try:
             info = srt_media.probe(ff, self._video_path, timeout=30)
         except (srt_media.MediaError, OSError) as e:
-            messagebox.showwarning("Video", f"Cannot read {Path(self._video_path).name}:\n{e}", parent=self)
+            messagebox.showwarning(t_('video_panel.video'), t_('probe_video.cannot_read_p0_e', p0=Path(self._video_path).name, e=e), parent=self)
             return False
         self._video_probe = info
         self._audio_streams = [x for x in info["streams"] if x["type"] == "audio"]
@@ -5245,19 +6853,19 @@ class App(tk.Tk):
         if labels:
             self._audio_combo.current(default_audio_track(self._audio_streams, self._detected_code))
         else:
-            self._audio_var.set("no audio track")
+            self._audio_var.set(t_('probe_video.no_audio_track'))
         fps = [x["fps"] for x in info["streams"] if x["type"] == "video" and x.get("fps")]
         self._video_ms, self._video_fps = info.get("duration_ms"), (fps[0] if fps else None)
         return True
 
     def _choose_video(self):
         start = Path(self._video_path or self.input_path or ".").parent
-        path = filedialog.askopenfilename(title="The video of this subtitle", initialdir=str(start),
-                                          filetypes=[("Videos", " ".join(f"*{e}" for e in VIDEO_EXTS)),
-                                                     ("All files", "*.*")])
+        path = filedialog.askopenfilename(title=t_('choose_video_link.the_video_of_this_subtitle'), initialdir=str(start),
+                                          filetypes=[(t_('choose_video_link.videos'), " ".join(f"*{e}" for e in VIDEO_EXTS)),
+                                                     (t_('tables.all_files'), "*.*")])
         if path:
             self._set_video(path)
-            if self._auto is not None and self._auto.get("kind") == "video":
+            if self._auto is not None and self._auto.get("kind") in ("video", "video_track"):
                 self._auto = None
             self._sync_recompute()
 
@@ -5265,10 +6873,9 @@ class App(tk.Tk):
         if self._sync_job is not None or not self.source_blocks or not self._video_path or self.is_translating:
             return
         if not _has_numpy():
-            messagebox.showwarning("Package missing", "Sync to the video needs the numpy package:\n"
-                                                      "python -m pip install numpy", parent=self)
+            messagebox.showwarning(t_('sync_analyse.package_missing'), t_('video_analyse.sync_to_the_video_needs_the'), parent=self)
             return
-        self.ensure_ffmpeg("Sync to the video", lambda ff: self._video_analyse_with(ff, self.source_blocks))
+        self.ensure_ffmpeg(t_('video_analyse.sync_to_the_video'), lambda ff: self._video_analyse_with(ff, self.source_blocks))
 
     def _video_analyse_with(self, ff, blocks, check_only_name=None):
         """check_only_name: the reference subtitle is checked against the audio instead (T11)."""
@@ -5277,7 +6884,7 @@ class App(tk.Tk):
         if self._video_probe is None and not self._probe_video(ff):
             return
         if not self._audio_streams:
-            messagebox.showwarning("Video", f"{Path(self._video_path).name} has no audio track.", parent=self)
+            messagebox.showwarning(t_('video_panel.video'), t_('video_analyse_with.p0_has_no_audio_track', p0=Path(self._video_path).name), parent=self)
             return
         k = max(0, self._audio_combo.current())
         stream = self._audio_streams[k]
@@ -5286,22 +6893,32 @@ class App(tk.Tk):
         token = object()
         self._sync_job, self._sync_cancel = token, False
         self._video_prog["value"] = 0
-        self._video_prog_label.configure(text="Reading the audio…")
+        self._video_prog_label.configure(text=t_('video_analyse_with.reading_the_audio'))
         self._sync_recompute()
 
         def progress_audio(frac):
             self._post(lambda: token is self._sync_job and (self._video_prog.configure(value=frac * 0.85),
                                                           self._video_prog_label.configure(
-                                                              text=f"Reading the audio… {frac * 100:.0f} %")))
+                                                              text=t_('progress_audio.reading_the_audio_p0_0f', p0=frac * 100))))
 
         def progress_match(frac, text):
             self._post(lambda: token is self._sync_job and (self._video_prog.configure(value=0.85 + frac * 0.15),
                                                           self._video_prog_label.configure(text=text)))
 
+        force_audio = bool(getattr(self, "_sy1_audio_only", None) and self._sy1_audio_only.get())
+        probe = self._video_probe
+
         def work():
             cancel = lambda: self._sync_cancel or self._sync_job is not token      # noqa: E731
             try:
                 ch = stream.get("channels")
+                if check_only_name is None and not force_audio:            # v0.10.1 (SY1): the text track first
+                    tr = self._sy1_try_track(ff, video, probe, blocks, cancel, stream["index"], ch, progress_match)
+                    if tr.get("res") is not None:
+                        self._post(lambda: self._video_track_done(token, tr, blocks))
+                        return
+                    if tr.get("reason"):
+                        self._log(t_('work.sync_to_the_video_p0_using', p0=tr['reason']), "info")
                 sp = srt_media.load_cached_speech(video, stream["index"], channels=ch)
                 if sp is None:
                     sp = srt_media.detect_speech(ff, video, stream["index"], duration, progress_audio, cancel,
@@ -5324,28 +6941,80 @@ class App(tk.Tk):
         self._sync_job = None
         name = Path(self._video_path).name
         if error == "cancelled":
-            self._log("Sync to the video cancelled; FFmpeg was stopped.", "info")
+            self._log(t_('video_done.sync_to_the_video_cancelled_ffmpeg'), "info")
         elif error:
-            self._log(f"Sync to the video failed: {error}", "error")
-            messagebox.showerror("Sync", f"The analysis failed:\n{error}", parent=self)
+            self._log(t_('video_done.sync_to_the_video_failed_error', error=error), "error")
+            messagebox.showerror(t_('sync_done.sync'), t_('sync_done.the_analysis_failed_error', error=error), parent=self)
         elif check_only_name:                  # T11: is the reference subtitle itself in sync with the audio?
             ok = res.status == "in_sync"
-            note = ("✓ in sync with the audio" if ok else res.status_text().replace("⚠ ", "⚠ "))
+            note = (t_('video_done.in_sync_with_the_audio') if ok else res.status_text().replace("⚠ ", "⚠ "))
             self._refcheck_note.configure(text=note, fg=COLORS["chip_ok_fg"] if ok else COLORS["warning"])
-            self._log(f"Reference check: {check_only_name} vs the audio of {name}: {res.status_text()} "
-                      f"(confidence {res.confidence:.2f})", "success" if ok else "warn")
+            self._log(t_('video_done.reference_check_check_only_name_vs', check_only_name=check_only_name, name=name, p0=res.status_text(), p1=res.confidence), "success" if ok else "warn")
             if not ok and res.status != "cannot_tell":
-                messagebox.showwarning("Reference not in sync",
-                                       f"{check_only_name} is not in sync with the audio:\n{res.status_text()}"
-                                       "\n\nSync to the video instead, or fix the reference first.", parent=self)
+                messagebox.showwarning(t_('video_done.reference_not_in_sync'),
+                                       t_('video_done.check_only_name_is_not_in', check_only_name=check_only_name, p0=res.status_text()), parent=self)
         elif blocks is self.source_blocks:
             self._auto = {"res": res, "ref_path": self._video_path, "ref_blocks": None, "kind": "video",
                           "ref_times": [tuple(x) for x in sp["times"]], "ref_starts": [x[0] for x in sp["times"]],
                           "blocks": blocks, "track": track, "detector": sp["detector"], "channel": sp.get("channel")}
             self._sync_check = (res, name, blocks)
             src = "cached" if sp.get("cached") else f"{sp['detector']}, {sp['elapsed']:.0f} s"
-            self._log(f"Sync to the video: {res.status_text(name)} — confidence {res.confidence:.2f} "
-                      f"(speech: {src}; match {res.elapsed:.1f} s)", "success" if res.status == "in_sync" else "warn")
+            self._log(t_('video_done.sync_to_the_video_p0_confidence', p0=res.status_text(name), p1=res.confidence, src=src, p2=res.elapsed), "success" if res.status == "in_sync" else "warn")
+            self._prefill_fine_tune(res)
+        self._update_sync_row()
+        self._sync_recompute()
+
+    # ── v0.10.1 · SY1: the video's own text track before its audio ───
+    def _sy1_try_track(self, ff, video, probe, blocks, cancel, stream_index, channels, progress) -> dict:
+        """(worker thread) {"res", "track", "track_blocks", "label"} when a text track of the video matches the
+        subtitle; else {"reason": …} and the audio is used. Timing only (S2 engine), so any language works."""
+        tracks = srt_media.subtitle_tracks(probe or {})
+        cands = [t for t in tracks if t["text"] and not t.get("forced")]
+        if not cands:
+            pics = sum(1 for t in tracks if not t["text"])
+            return {"reason": t_('sy1_try_track.the_video_has_no_text_subtitle') + (t_('sy1_try_track.only_pics_picture_track_s_which', pics=pics) if pics else "")}
+        progress(0.0, t_('sy1_try_track.reading_the_video_s_subtitle_tracks'))
+        files = srt_media.extract_tracks(ff, video, cands, cancel=cancel)
+        for t in cands:
+            t["file"] = files.get(t["index"], "")
+            try:
+                t["_blocks"] = load_subtitle(t["file"]).blocks if t["file"] else []
+            except Exception:
+                t["_blocks"] = []
+            t["lines"] = len(t["_blocks"])
+        track = pick_sync_track(cands)
+        if track is None:
+            return {"reason": t_('sy1_try_track.the_video_s_text_tracks_could')}
+        lang = language_name_ui(track.get("language", "")) or track.get("language") or t_('track_display.no_language_tag')
+        short = t_('sy1_try_track.lang_subtitle_track_track_n', lang=lang, n=track['n'])
+        label = t_('sy1_try_track.its_lang_subtitle_track_track', lang=lang, n=track['n'])
+        progress(0.3, t_('sy1_try_track.comparing_with_label', label=label))
+        res = srt_sync.match_blocks(track["_blocks"], blocks, cancel=cancel)
+        if res.status == "cannot_tell" or res.low_confidence:
+            return {"reason": t_('sy1_try_track.label_did_not_match_this_subtitle', label=label, p0=res.confidence)}
+        sp = srt_media.load_cached_speech(video, stream_index, channels=channels)
+        if sp is not None:                                     # T11-style: is the track itself in sync with speech?
+            chk = srt_sync.match_speech(sp["times"], track["_blocks"], cancel=cancel)
+            if chk.status not in ("in_sync", "cannot_tell"):
+                return {"reason": t_('sy1_try_track.label_is_itself_not_in_sync', label=label, p0=chk.status_text())}
+        return {"res": res, "track": track, "track_blocks": track["_blocks"], "label": label, "short": short}
+
+    def _video_track_done(self, token, tr, blocks):
+        if token is not self._sync_job:
+            return
+        self._sync_job = None
+        if blocks is self.source_blocks:
+            ref = tr["track_blocks"]
+            times = [timestamp_ms(b["timestamp"]) for b in ref]
+            order = sorted(range(len(times)), key=lambda i: times[i][0])
+            res = tr["res"]
+            self._auto = {"res": res, "ref_path": self._video_path, "ref_blocks": [ref[i] for i in order],
+                          "ref_times": [times[i] for i in order], "ref_starts": [times[i][0] for i in order],
+                          "blocks": blocks, "kind": "video_track", "track_label": tr["label"],
+                          "ref_label": tr["label"]}
+            name = Path(self._video_path).name
+            self._sync_check = (res, name, blocks)
+            self._log(t_('video_track_done.sync_to_the_video_s_p0', p0=tr['short'],p1=res.status_text(name), p2=res.confidence), "success" if res.status == "in_sync" else "warn")
             self._prefill_fine_tune(res)
         self._update_sync_row()
         self._sync_recompute()
@@ -5354,10 +7023,10 @@ class App(tk.Tk):
         """T11: test the reference subtitle against the video's audio before trusting it."""
         if not self._ref_path or not self._video_path or self._sync_job is not None:
             return
-        ref = self._read_doc(self._ref_path, "the reference")
+        ref = self._read_doc(self._ref_path, t_('check_reference_audio.the_reference'))
         if ref:
-            self._refcheck_note.configure(text="checking…", fg=COLORS["text_dim"])
-            self.ensure_ffmpeg("Checking the reference against the video",
+            self._refcheck_note.configure(text=t_('check_reference_audio.checking'), fg=COLORS["text_dim"])
+            self.ensure_ffmpeg(t_('check_reference_audio.checking_the_reference_against_the_video'),
                                lambda ff: self._video_analyse_with(ff, ref.blocks, Path(self._ref_path).name))
 
     # ── Check a folder (S2) ──────────────────────────────────────────
@@ -5366,18 +7035,18 @@ class App(tk.Tk):
         if self._sync_job is not None or not self.source_blocks:
             return
         if not _has_numpy():
-            messagebox.showwarning("Package missing", "Checking needs the numpy package:\npython -m pip install numpy",
+            messagebox.showwarning(t_('sync_analyse.package_missing'), t_('check_folder.checking_needs_the_numpy_package_python'),
                                    parent=self)
             return
         if folder is None:
-            folder = filedialog.askdirectory(title="Folder with subtitles to check",
+            folder = filedialog.askdirectory(title=t_('check_folder.folder_with_subtitles_to_check'),
                                              initialdir=str(Path(self.input_path).parent))
         if not folder:
             return
         paths = [str(q) for q in sorted(Path(folder).iterdir()) if q.is_file() and q.suffix.lower() in TEXT_FORMATS
                  and not same_file(str(q), self.input_path) and not picture_subtitle_reason(str(q))]
         if not paths:
-            messagebox.showinfo("Check a folder", "There are no other subtitles in this folder.", parent=self)
+            messagebox.showinfo(t_('sync_verdict.check_a_folder'), t_('check_folder.there_are_no_other_subtitles_in'), parent=self)
             return
         ref_blocks, ref_name = self.source_blocks, Path(self.input_path).name
         token = object()
@@ -5386,7 +7055,7 @@ class App(tk.Tk):
 
         def progress(k, n, name):
             self._post(lambda: token is self._sync_job and self._folder_status.configure(
-                text=f"{k + 1} of {n}: {middle_ellipsis(name, 40)}"))
+                text=t_('progress.p0_of_n_p1', p0=k + 1, n=n, p1=middle_ellipsis(name, 40))))
 
         def work():
             try:
@@ -5401,28 +7070,28 @@ class App(tk.Tk):
         if token is not self._sync_job:
             return
         self._sync_job = None
-        self._folder_status.configure(text="" if rows is not None else "cancelled")
+        self._folder_status.configure(text="" if rows is not None else t_('folder_done.cancelled'))
         self._sync_recompute()
         if rows is None:
             return
         self._folder_rows = rows
-        self._log(f"Folder check against {ref_name}: {len(rows)} file(s)", "info")
+        self._log(t_('folder_done.folder_check_against_ref_name_p0', ref_name=ref_name, p0=len(rows)), "info")
         for r in rows:
             self._log(f"  {Path(r['file']).name}: {r['text']}", "info")
         self._show_folder_report(ref_name, rows)
 
     def _show_folder_report(self, ref_name, rows):
         C = COLORS
-        dlg = self._dialog("Sync check of a folder", 940, 480)
+        dlg = self._dialog(t_('folder_report.sync_check_of_a_folder'), 940, 480)
         dlg.minsize(self.px(640), self.px(320))
-        tk.Label(dlg, text=f"Compared with {ref_name} (timing only). Nothing was changed.", font=FONTS["small"],
+        tk.Label(dlg, text=t_('folder_report.compared_with_ref_name_timing_only', ref_name=ref_name), font=FONTS["small"],
                  fg=C["text"], bg=C["bg_card"], anchor="w").pack(fill="x", padx=16, pady=(14, 6))
         br = tk.Frame(dlg, bg=C["bg_card"])
         br.pack(side="bottom", fill="x", padx=16, pady=12)
         fr = tk.Frame(dlg, bg=C["bg_card"])
         fr.pack(fill="both", expand=True, padx=16)
-        cols = (("file", 330, "File"), ("status", 330, "Status"), ("conf", 80, "Confidence"),
-                ("overlap", 170, "Overlap before → after"))
+        cols = (("file", 330, t_('folder_report.file')), ("status", 330, t_('folder_report.status')), ("conf", 80, t_('folder_report.confidence')),
+                ("overlap", 170, t_('folder_report.overlap_before_after')))
         tv = ttk.Treeview(fr, columns=[c for c, _, _ in cols], show="headings", style="Subs.Treeview")
         for c, w, t in cols:
             tv.heading(c, text=t, anchor="w")
@@ -5438,18 +7107,18 @@ class App(tk.Tk):
         text = folder_report_text(ref_name, rows)
 
         def save():
-            out = filedialog.asksaveasfilename(title="Save the folder report", defaultextension=".md",
+            out = filedialog.asksaveasfilename(title=t_('save.save_the_folder_report'), defaultextension=".md",
                                                initialfile="sync_check_report.md",
-                                               filetypes=[("Markdown", "*.md"), ("Text files", "*.txt")])
+                                               filetypes=[("Markdown", "*.md"), (t_('load_glossary_file.text_files'), "*.txt")])
             if out:
                 try:
                     _atomic_write_text(Path(out), text)
-                    self._log(f"Folder report saved: {out}", "info")
+                    self._log(t_('save.folder_report_saved_out', out=out), "info")
                 except Exception as e:
-                    messagebox.showerror("Save failed", str(e), parent=dlg)
-        self._flat_btn(br, "Close", dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
-        self._flat_btn(br, "Save report…", save, padx=12, pady=5).pack(side="right", padx=(0, 6))
-        self._flat_btn(br, "Copy report", lambda: self._copy_text(text, "Report copied"), padx=12,
+                    messagebox.showerror(t_('save_glossary_sidecar.save_failed'), str(e), parent=dlg)
+        self._flat_btn(br, t_('folder_report.close'), dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
+        self._flat_btn(br, t_('folder_report.save_report'), save, padx=12, pady=5).pack(side="right", padx=(0, 6))
+        self._flat_btn(br, t_('folder_report.copy_report'), lambda: self._copy_text(text, t_('folder_report.report_copied')), padx=12,
                        pady=5).pack(side="right", padx=(0, 6))
         self._folder_dlg = dlg
 
@@ -5458,8 +7127,7 @@ class App(tk.Tk):
         if not (self._tr_lines or self.translated_blocks):
             return True
         if not messagebox.askokcancel(
-                what, "The translation in the table was made with the old times. It is cleared from the table "
-                      "(files already saved are not changed); translate again afterwards.\n\nContinue?",
+                what, t_('clear_translation_for_sync.the_translation_in_the_table_was'),
                 parent=self):
             return False
         self._tr_lines, self._flags, self.translated_blocks, self.qc_issues = {}, {}, [], []
@@ -5469,13 +7137,12 @@ class App(tk.Tk):
     def _sync_apply(self):
         if self.is_translating or not self._sync_pending or self._sync_pending[0].is_identity:
             return
-        if not self._clear_translation_for_sync("Apply sync"):
+        if not self._clear_translation_for_sync(t_('sync_apply.apply_sync')):
             return
         tmap = self._sync_pending[0]
         auto = self._auto_valid(self._sync_method) if self._sync_method in ("auto_sub", "auto_video") else None
         if auto is not None and auto["res"].low_confidence and not messagebox.askokcancel(
-                "Low confidence", f"The match has a low confidence ({auto['res'].confidence:.2f}). Check the "
-                                  "preview: do the reference lines meet the right lines?\n\nApply anyway?",
+                t_('sync_apply.low_confidence'), t_('sync_apply.the_match_has_a_low_confidence', p0=auto['res'].confidence),
                 icon="warning", parent=self):
             return                       # X1: nothing changes until the user confirms
         doc = self.doc
@@ -5487,24 +7154,24 @@ class App(tk.Tk):
         self.source_blocks = res.blocks
         doc.blocks = res.blocks
         self._sync_info = self._sync_report_info(tmap, res, old, auto)
-        msg = f"Sync applied: {tmap.label} — {res.moved:,} block(s) moved"
+        msg = t_('sync_apply.sync_applied_p0_p1_block_s', p0=tmap.label, p1=res.moved)
         if res.dropped:
-            msg += f", {len(res.dropped)} dropped (ended before 0:00)"
+            msg += t_('sync_apply.p0_dropped_ended_before_0_00', p0=len(res.dropped))
         if res.clamped:
-            msg += f", {len(res.clamped)} clamped at 0:00"
-        self._log(msg + ". The file on disk is unchanged.", "success")
+            msg += t_('sync_apply.p0_clamped_at_0_00', p0=len(res.clamped))
+        self._log(msg + t_('sync_apply.the_file_on_disk_is_unchanged'), "success")
         self._sync_set_defaults()
         self._update_file_info()
         self._fill_table()
         self._refresh_cost()
         self._sync_recompute()
-        self.status_text.set(f"Synced in the app ({tmap.label}). Translate it, or Save synced copy… on the Sync tab")
+        self.status_text.set(t_('sync_apply.synced_in_the_app_p0_translate', p0=tmap.label))
 
     def _sync_undo(self):
         snap = self._sync_snapshot
         if snap is None or self.is_translating:
             return
-        if not self._clear_translation_for_sync("Undo sync"):
+        if not self._clear_translation_for_sync(t_('sync_tab.undo_sync')):
             return
         doc = self.doc
         self.source_blocks = snap["blocks"]
@@ -5514,32 +7181,34 @@ class App(tk.Tk):
         self.problems, self._repair_log = snap["problems"], snap["repair_log"]
         self._sync_snapshot = None
         self._sync_info = None
-        self._log("Sync undone: the original times are back.", "info")
+        self._log(t_('sync_undo.sync_undone_the_original_times_are'), "info")
         self._sync_set_defaults()
         self._update_file_info()
         self._fill_table()
         self._refresh_cost()
         self._sync_recompute()
-        self.status_text.set("Sync undone: the original times are back")
+        self.status_text.set(t_('sync_undo.sync_undone_the_original_times_are_2'))
 
     def _sync_report_info(self, tmap, res, old_blocks, auto=None) -> dict:
         doc = self.doc
-        ratio_line = (f"Speed: {tmap.ratio:.5f} ({srt_sync.describe_ratio(tmap.ratio)})" if tmap.is_linear
-                      else f"Segments: {len(tmap.segments)}")
+        ratio_line = (t_('sync_report_info.speed_p0_5f_p1', p0=tmap.ratio, p1=srt_sync.describe_ratio(tmap.ratio)) if tmap.is_linear
+                      else t_('sync_report_info.segments_p0', p0=len(tmap.segments)))
         idx = srt_sync.dialogue_indexes(old_blocks)
         t0 = timestamp_ms(old_blocks[idx[0]]["timestamp"])[0] if idx else 0
-        lang = _LANG_LABEL.get(self._detected_code, "language not detected")
+        lang = lang_ui(self._detected_code) if self._detected_code in _LANG_LABEL else \
+            t_('sync_report_info.language_not_detected')
         return {
             "file": self.input_path, "format": doc.label, "encoding": self._enc_short, "language": lang,
             "blocks": len(old_blocks), "method": SYNC_METHOD_NAMES.get(tmap.kind, tmap.kind),
-            "result": [tmap.label, f"Offset at the first line: {srt_sync.fmt_offset(tmap.offset_at(t0))}",
+            "result": [tmap.label, t_('sync_report_info.offset_at_the_first_line_p0', p0=srt_sync.fmt_offset(tmap.offset_at(t0))),
                        ratio_line],
             "moved": res.moved,
             "clamped": [(timestamp_ms(old_blocks[i]["timestamp"])[0], srt_sync.first_words(old_blocks[i]))
                         for i in res.clamped],
             "dropped": [(timestamp_ms(old_blocks[i]["timestamp"])[0], srt_sync.first_words(old_blocks[i]))
                         for i in res.dropped],
-            "ads_removed": sum(1 for line in self._repair_log if "ad" in line.lower() and "remov" in line.lower()),
+            "ads_removed": sum(1 for line in self._repair_log if "ad" in english(line).lower()
+                               and "remov" in english(line).lower()),       # UI1: looks at the English text
             "sample": srt_sync.sample_for_report(old_blocks, res),
             "output": "", "backup": "", "app_version": APP_VERSION,
             "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -5548,20 +7217,23 @@ class App(tk.Tk):
     def _auto_report_info(self, tmap, res, old_blocks, auto, lang) -> dict:
         m = auto["res"]
         if auto.get("kind") == "video":
-            reference = (f"{Path(auto['ref_path']).name}, {auto.get('track', 'audio')} · speech: {auto.get('detector')}"
-                         f"{' (centre channel)' if auto.get('channel') == 'center' else ''}")
-            notes = [f"{srt_sync.fmt_ms(a)[:8]}–{srt_sync.fmt_ms(b)[:8]}: speech but no subtitle — this scene is "
-                     "probably not in the subtitle's version" for a, b in m.ref_gaps]
+            reference = (t_('auto_report_info.p0_p1_speech_p2_p3', p0=Path(auto['ref_path']).name, p1=auto.get('track', 'audio'), p2=auto.get('detector'), p3=t_('auto_report_info.centre_channel') if auto.get('channel') == 'center' else ''))
+            notes = [t_('auto_report_info.p0_p1_speech_but_no_subtitle', p0=srt_sync.fmt_ms(a)[:8], p1=srt_sync.fmt_ms(b)[:8]) for a, b in m.ref_gaps]
+        elif auto.get("kind") == "video_track":                        # v0.10.1 (SY1)
+            reference = f"{Path(auto['ref_path']).name}, {auto.get('track_label', t_('auto_verdict.its_subtitle_track'))}"
+            notes = [t_('auto_report_info.track_text_with_no_line_in', p0=srt_sync.fmt_ms(a)[:8], p1=srt_sync.fmt_ms(b)[:8])
+                     for a, b in m.ref_gaps]
         else:
-            ref_lang = _LANG_LABEL.get(detect_language(auto["ref_blocks"]), "language not detected")
+            rcode = detect_language(auto["ref_blocks"])
+            ref_lang = lang_ui(rcode) if rcode in _LANG_LABEL else t_('sync_report_info.language_not_detected')
             reference = f"{self._ref_name(auto['ref_path'])} ({auto.get('ref_label', '')}, {ref_lang})"
-            notes = [f"Reference text with no line in this subtitle: {srt_sync.fmt_ms(a)[:8]}–"
-                     f"{srt_sync.fmt_ms(b)[:8]} (probably a scene that is not in this version)" for a, b in m.ref_gaps]
+            notes = [t_('auto_report_info.reference_text_with_no_line_in', p0=srt_sync.fmt_ms(a)[:8], p1=srt_sync.fmt_ms(b)[:8]) for a, b in m.ref_gaps]
         return {
             "file": self.input_path, "format": self.doc.label, "encoding": self._enc_short, "language": lang,
-            "blocks": len(old_blocks), "method": "To the video" if auto.get("kind") == "video" else
-            "To another subtitle", "reference": reference,
-            "result": [m.status_text(), tmap.label, f"Speed: {m.ratio:.5f} ({srt_sync.describe_ratio(m.ratio)})"],
+            "blocks": len(old_blocks), "method": t_('auto_report_info.to_the_video_its_audio') if auto.get("kind") == "video" else
+            t_('auto_report_info.to_the_video_p0', p0=auto.get('track_label', t_('auto_verdict.its_subtitle_track'))) if auto.get("kind") == "video_track"
+            else t_('tables.to_another_subtitle'), "reference": reference,
+            "result": [m.status_text(), tmap.label, t_('sync_report_info.speed_p0_5f_p1', p0=m.ratio, p1=srt_sync.describe_ratio(m.ratio))],
             "segments": [(g["from_ms"], g["to_ms"], g["offset_ms"]) for g in m.segments] if len(m.segments) > 1
             else [],
             "confidence": m.confidence, "overlap": (m.overlap_before, m.overlap_after),
@@ -5573,7 +7245,8 @@ class App(tk.Tk):
             "unmatched": [(timestamp_ms(old_blocks[i]["timestamp"])[0], srt_sync.first_words(old_blocks[i]))
                           for i in m.unmatched if i < len(old_blocks)],
             "notes": notes,
-            "ads_removed": sum(1 for line in self._repair_log if "ad" in line.lower() and "remov" in line.lower()),
+            "ads_removed": sum(1 for line in self._repair_log if "ad" in english(line).lower()
+                               and "remov" in english(line).lower()),       # UI1: looks at the English text
             "sample": srt_sync.sample_for_report(old_blocks, res),
             "output": "", "backup": "", "app_version": APP_VERSION,
             "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -5587,7 +7260,7 @@ class App(tk.Tk):
         if not text:
             return
         C = COLORS
-        dlg = self._dialog("Sync report", 720, 560)
+        dlg = self._dialog(t_('sync_report.sync_report'), 720, 560)
         dlg.minsize(self.px(480), self.px(320))
         br = tk.Frame(dlg, bg=C["bg_card"])
         br.pack(side="bottom", fill="x", padx=16, pady=12)
@@ -5596,9 +7269,9 @@ class App(tk.Tk):
         txt.pack(fill="both", expand=True)
         txt.insert("1.0", text)
         txt.configure(state="disabled")
-        self._flat_btn(br, "Close", dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
-        self._flat_btn(br, "Save as .txt…", self._save_sync_report, padx=12, pady=5).pack(side="right", padx=(0, 6))
-        self._flat_btn(br, "Copy", lambda: self._copy_text(text, "Report copied"), padx=12,
+        self._flat_btn(br, t_('folder_report.close'), dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
+        self._flat_btn(br, t_('sync_report.save_as_txt'), self._save_sync_report, padx=12, pady=5).pack(side="right", padx=(0, 6))
+        self._flat_btn(br, t_('log_tab.copy'), lambda: self._copy_text(text, t_('folder_report.report_copied')), padx=12,
                        pady=5).pack(side="right", padx=(0, 6))
         self._sync_report_dlg = dlg
 
@@ -5607,18 +7280,18 @@ class App(tk.Tk):
         if not text:
             return
         stem = Path(self.input_path).stem if self.input_path else "subtitle"
-        out = filedialog.asksaveasfilename(title="Save sync report", defaultextension=".txt",
+        out = filedialog.asksaveasfilename(title=t_('save_sync_report.save_sync_report'), defaultextension=".txt",
                                            initialfile=f"{stem}.sync-report.txt",
                                            initialdir=str(Path(self.input_path).parent) if self.input_path else "",
-                                           filetypes=[("Text files", "*.txt")])
+                                           filetypes=[(t_('load_glossary_file.text_files'), "*.txt")])
         if not out:
             return
         try:
             _atomic_write_text(Path(out), text)
-            self._log(f"Sync report saved: {out}", "info")
-            self.status_text.set(f"Sync report saved: {Path(out).name}")
+            self._log(t_('save_sync_report.sync_report_saved_out', out=out), "info")
+            self.status_text.set(t_('save_sync_report.sync_report_saved_p0', p0=Path(out).name))
         except Exception as e:
-            messagebox.showerror("Save failed", f"Could not save:\n{out}\n\n{e}")
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e))
 
     def _sync_save_copy(self, out: str = None):
         """Save the synced subtitle. out=None asks with a Save dialog pre-filled with the original name."""
@@ -5627,7 +7300,7 @@ class App(tk.Tk):
             return
         src = Path(self.input_path)
         if out is None:
-            out = filedialog.asksaveasfilename(title="Save synced subtitle", initialfile=src.name,
+            out = filedialog.asksaveasfilename(title=t_('sync_save_copy.save_synced_subtitle'), initialfile=src.name,
                                                initialdir=str(src.parent), defaultextension=src.suffix,
                                                filetypes=OPEN_FILETYPES)
         if not out:
@@ -5636,14 +7309,14 @@ class App(tk.Tk):
             bak = None
             if same_file(out, self.input_path):
                 bak = write_backup(src)
-                self._log(f"Backup written: {bak.name}", "info")
+                self._log(t_('save_track_as.backup_written_p0', p0=bak.name), "info")
             text = render_subtitle(doc, self.source_blocks, "same")
             enc, note = output_encoding_for(self.output_enc.get(), doc.encoding, text, doc.is_srt)
             if not doc.is_srt and enc == "utf-8-sig" and self.output_enc.get() == "utf-8-sig":
                 enc = "utf-8"            # BOM only for SRT, as for translations
             write_subtitle_text(text, out, enc)
         except Exception as e:
-            messagebox.showerror("Save failed", f"Could not save:\n{out}\n\n{e}")
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e))
             return
         if note:
             self._log(note, "warn")
@@ -5651,10 +7324,11 @@ class App(tk.Tk):
             self._sync_info["output"] = out
             self._sync_info["backup"] = str(bak) if bak else ""
             self._sync_info["date"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-        self._log(f"Synced copy saved: {out}" + (f"  (backup: {bak.name})" if bak else ""), "success")
-        self.status_text.set(f"Synced copy saved: {Path(out).name}")
+        self._log(t_('sync_save_copy.synced_copy_saved_out', out=out) + (t_('sync_save_copy.backup_p0', p0=bak.name) if bak else ""), "success")
+        self.status_text.set(t_('sync_save_copy.synced_copy_saved_p0', p0=Path(out).name))
         self._last_saved = out
         self._show_open_link(True)
+        self._update_overview()                  # v0.10.1 (LY1): the Sync card says "Saved."
         self._show_sync_report()
 
     # FFMPEG ON DEMAND (v0.10.0 · S3) ───────────────────────────────
@@ -5666,32 +7340,32 @@ class App(tk.Tk):
         if not getattr(self, "_ff_status", None) or not self._ff_status.winfo_exists():
             return
         ff = self._ffmpeg()
-        where = {"settings": "chosen file", "downloaded": "downloaded by the app", "path": "on the PATH"}
+        where = {"settings": t_('ff_status.chosen_file'), "downloaded": t_('ff_status.downloaded_by_the_app'), "path": t_('ff_status.on_the_path')}
         if ff:
-            self._ff_status.configure(text=f"✓ Found ({where[ff['source']]}): {middle_ellipsis(ff['ffmpeg'], 60)}",
+            self._ff_status.configure(text=t_('ff_status.found_p0_p1', p0=where[ff['source']], p1=middle_ellipsis(ff['ffmpeg'], 60)),
                                       fg=COLORS["success"])
             self._ff_tip.text = ff["ffmpeg"]
         else:
-            self._ff_status.configure(text="Not found. Download it or choose ffmpeg.exe.", fg=COLORS["text_dim"])
+            self._ff_status.configure(text=t_('ff_status.not_found_download_it_or_choose'), fg=COLORS["text_dim"])
             self._ff_tip.text = ""
 
     def _choose_ffmpeg(self, then=None):
-        path = filedialog.askopenfilename(title="Choose ffmpeg.exe (ffprobe.exe must be next to it)",
-                                          filetypes=[("ffmpeg", "ffmpeg.exe ffmpeg"), ("All files", "*.*")])
+        path = filedialog.askopenfilename(title=t_('choose_ffmpeg.choose_ffmpeg_exe_ffprobe_exe_must'),
+                                          filetypes=[("ffmpeg", "ffmpeg.exe ffmpeg"), (t_('tables.all_files'), "*.*")])
         if not path:
             return None
         ff = srt_media.find_ffmpeg(path, tools_dir=Path(path).parent / "__no_download__", path_env="")
         if not ff:
-            messagebox.showwarning("FFmpeg", "ffprobe.exe must be in the same folder as ffmpeg.exe.", parent=self)
+            messagebox.showwarning(t_('choose_ffmpeg.ffmpeg'), t_('choose_ffmpeg.ffprobe_exe_must_be_in_the'), parent=self)
             return None
         try:
             ver = srt_media.ffmpeg_version(ff)
         except srt_media.MediaError as e:
-            messagebox.showwarning("FFmpeg", str(e), parent=self)
+            messagebox.showwarning(t_('choose_ffmpeg.ffmpeg'), str(e), parent=self)
             return None
         self._ffmpeg_path = ff["ffmpeg"]
         save_config({"ffmpeg_path": self._ffmpeg_path})
-        self._log(f"FFmpeg chosen: {ff['ffmpeg']} — {ver}", "info")
+        self._log(t_('choose_ffmpeg.ffmpeg_chosen_p0_ver', p0=ff['ffmpeg'], ver=ver), "info")
         self._update_ff_status()
         if then:
             then(ff)
@@ -5703,28 +7377,37 @@ class App(tk.Tk):
         if ff:
             then(ff)
             return
+        if not srt_media.CAN_DOWNLOAD:           # LX1: Linux / macOS — the system's FFmpeg, no download
+            self._ff_ask = self._message_dialog(
+                t_('ensure_ffmpeg.video_tools_needed'), t_('ensure_ffmpeg.why_needs_ffmpeg', why=why), [
+                    (t_('ensure_ffmpeg.what'), t_('ensure_ffmpeg.install_it_with_your_package_manager'), COLORS["text"]),
+                    (t_('ensure_ffmpeg.already_have_it'), t_('choose_ffmpeg.choose_ffmpeg_exe_ffprobe_exe_must'),
+                     COLORS["text_dim"])],
+                [(t_('ensure_ffmpeg.cancel'), lambda: None, False),
+                 (t_('settings.choose_ffmpeg_exe'), lambda: self._choose_ffmpeg(then), True)], w=640)
+            return
         size = srt_media.FFMPEG_SIZE / 1e6
         self._ff_ask = self._message_dialog(
-            "Video tools needed", f"{why} needs FFmpeg", [
-                ("What", "FFmpeg, the free video toolkit (LGPL licence), build " + srt_media.FFMPEG_BUILD, COLORS["text"]),
-                ("Download", f"about {size:.0f} MB, about {size * 2.1:.0f} MB on disk, once", COLORS["text"]),
-                ("Saved in", str(srt_media.TOOLS_DIR), COLORS["text_dim"]),
-                ("Already have it?", "Choose ffmpeg.exe (ffprobe.exe must be next to it)", COLORS["text_dim"])],
-            [("Cancel", lambda: None, False), ("Choose ffmpeg.exe…", lambda: self._choose_ffmpeg(then), False),
-             ("Download", lambda: self._download_ffmpeg(then), True)], w=640)
+            t_('ensure_ffmpeg.video_tools_needed'), t_('ensure_ffmpeg.why_needs_ffmpeg', why=why), [
+                (t_('ensure_ffmpeg.what'), t_('ensure_ffmpeg.ffmpeg_the_free_video_toolkit_lgpl') + srt_media.FFMPEG_BUILD, COLORS["text"]),
+                (t_('ensure_ffmpeg.download'), t_('ensure_ffmpeg.about_size_0f_mb_about_p0', size=size, p0=size * 2.1), COLORS["text"]),
+                (t_('ensure_ffmpeg.saved_in'), str(srt_media.TOOLS_DIR), COLORS["text_dim"]),
+                (t_('ensure_ffmpeg.already_have_it'), t_('choose_ffmpeg.choose_ffmpeg_exe_ffprobe_exe_must'), COLORS["text_dim"])],
+            [(t_('ensure_ffmpeg.cancel'), lambda: None, False), (t_('settings.choose_ffmpeg_exe'), lambda: self._choose_ffmpeg(then), False),
+             (t_('ensure_ffmpeg.download'), lambda: self._download_ffmpeg(then), True)], w=640)
 
     def _download_ffmpeg(self, then):
         """The download in a worker thread with a progress bar and Cancel; nothing is kept on a failure."""
-        if getattr(self, "_ff_job", None):
+        if getattr(self, "_ff_job", None) or not srt_media.CAN_DOWNLOAD:
             return
         C = COLORS
-        dlg = self._dialog("Downloading FFmpeg", 520, 170)
+        dlg = self._dialog(t_('download_ffmpeg.downloading_ffmpeg'), 520, 170)
         dlg.resizable(False, False)
-        tk.Label(dlg, text=f"FFmpeg {srt_media.FFMPEG_BUILD}", font=FONTS["small"], fg=C["text"], bg=C["bg_card"],
+        tk.Label(dlg, text=t_('download_ffmpeg.ffmpeg_p0', p0=srt_media.FFMPEG_BUILD), font=FONTS["small"], fg=C["text"], bg=C["bg_card"],
                  anchor="w").pack(fill="x", padx=20, pady=(16, 6))
         bar = ttk.Progressbar(dlg, style="P.Horizontal.TProgressbar", mode="determinate", maximum=1.0)
         bar.pack(fill="x", padx=20)
-        lab = tk.Label(dlg, text="Starting…", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w")
+        lab = tk.Label(dlg, text=t_('sync_analyse.starting'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w")
         lab.pack(fill="x", padx=20, pady=(6, 0))
         token = {"cancel": False}
         self._ff_job = token
@@ -5732,14 +7415,17 @@ class App(tk.Tk):
 
         def cancel():
             token["cancel"] = True
-            lab.configure(text="Cancelling…")
-        btn = self._flat_btn(dlg, "Cancel", cancel, padx=16, pady=4)
+            lab.configure(text=t_('cancel.cancelling'))
+        btn = self._flat_btn(dlg, t_('auto_panel.cancel'), cancel, padx=16, pady=4)
         btn.pack(side="bottom", anchor="e", padx=20, pady=12)
         dlg.protocol("WM_DELETE_WINDOW", cancel)
 
+        self._job_start("ffmpeg", determinate=True)  # v0.10.1 (PG1)
+
         def progress(done, total):
             self._post(lambda: dlg.winfo_exists() and (bar.configure(value=done / total if total else 0),
-                                                        lab.configure(text=f"{done / 1e6:.1f} of {total / 1e6:.1f} MB")))
+                                                        lab.configure(text=t_('progress.p0_1f_of_p1_1f_mb', p0=done / 1e6, p1=total / 1e6)),
+                                                        self._job_progress("ffmpeg", 100 * done / total if total else 0)))
 
         def work():
             try:
@@ -5753,37 +7439,42 @@ class App(tk.Tk):
 
         def finish(ff, error):
             self._ff_job = None
+            self._job_end("ffmpeg", ok=error in ("", "cancelled"))
             if dlg.winfo_exists():
                 dlg.destroy()
             self._update_ff_status()
             if error == "cancelled":
-                self._log("FFmpeg download cancelled; nothing was kept.", "info")
+                self._log(t_('finish.ffmpeg_download_cancelled_nothing_was_kept'), "info")
             elif error:
-                self._log(f"FFmpeg download failed: {error}", "error")
-                messagebox.showerror("FFmpeg", f"The download failed; nothing was kept.\n\n{error}", parent=self)
+                self._log(t_('finish.ffmpeg_download_failed_error', error=error), "error")
+                messagebox.showerror(t_('choose_ffmpeg.ffmpeg'), t_('finish.the_download_failed_nothing_was_kept', error=error), parent=self)
             else:
-                self._log(f"FFmpeg downloaded to {srt_media.TOOLS_DIR}", "success")
+                self._log(t_('finish.ffmpeg_downloaded_to_p0', p0=srt_media.TOOLS_DIR), "success")
                 then(ff)
         threading.Thread(target=work, daemon=True).start()
 
     # STATUS BAR ──────────────────────────────────────────────────────
     def _build_statusbar(self):
         C = COLORS
-        bar = tk.Frame(self, bg=C["bg_mid"], height=self.px(30))
-        bar.grid(row=2, column=0, sticky="ew")
+        bar = tk.Frame(self, bg=C["bg_mid"], height=self.px(STATUS_BAR_PX))     # v0.10.1 (SB1): taller, larger text
+        bar.grid(row=3, column=0, sticky="ew")
         bar.pack_propagate(False)
-        tk.Label(bar, textvariable=self.status_text, font=FONTS["tiny"], fg=C["text"], bg=C["bg_mid"],
-                 anchor="w", padx=self.px(12)).pack(side="left", fill="x", expand=True)
-        self._last_cost_lbl = tk.Label(bar, text="", font=FONTS["mono_sm"], fg=C["text_dim"], bg=C["bg_mid"],
-                                       padx=self.px(12))
+        self._status_bar = bar
+        self._status_label = tk.Label(bar, textvariable=self.status_text, font=FONTS["status"], fg=C["text_bright"],
+                                      bg=C["bg_mid"], anchor="w", padx=self.px(14))
+        self._status_label.pack(side="left", fill="x", expand=True)
+        self._last_cost_lbl = tk.Label(bar, text="", font=FONTS["status_mono"], fg=C["text"], bg=C["bg_mid"],
+                                       padx=self.px(14))
         self._last_cost_lbl.pack(side="right")
-        self._open_link = self._link(bar, "Open folder", lambda: self._open_folder(self._last_saved), bg=C["bg_mid"])
-        Tooltip(self._open_link, "Show the translated file in Explorer")
+        self._open_link = self._link(bar, t_('statusbar.open_folder'), lambda: self._open_folder(self._last_saved), bg=C["bg_mid"],
+                                     font=FONTS["status"])
+        Tooltip(self._open_link, t_('statusbar.show_the_translated_file_in_explorer'))
         self._update_url = ""                                    # v0.9.1 (X11): shown only when a newer release exists
-        self._update_link = self._link(bar, "", lambda: self._open_url(self._update_url), bg=C["bg_mid"])
+        self._update_link = self._link(bar, "", lambda: self._open_url(self._update_url), bg=C["bg_mid"],
+                                       font=FONTS["status"])
         self._update_link.configure(fg=C["success"])
-        Tooltip(self._update_link, "Open the download page of the new version on GitHub")
-        self.pct_label = tk.Label(bar, text="", font=FONTS["mono_sm"], fg=C["text_dim"], bg=C["bg_mid"], width=5)
+        Tooltip(self._update_link, t_('statusbar.open_the_download_page_of_the'))
+        self.pct_label = tk.Label(bar, text="", font=FONTS["status_mono"], fg=C["text"], bg=C["bg_mid"], width=5)
         self.pct_label.pack(side="right")
         self._pbar = ttk.Progressbar(bar, variable=self.progress_var, maximum=100, length=self.px(240),
                                      style="P.Horizontal.TProgressbar")
@@ -5792,12 +7483,11 @@ class App(tk.Tk):
         self._show_progress(False)
 
     def _show_progress(self, on: bool):
-        if on and not self._pbar_shown:
-            self._pbar.pack(side="right", padx=(0, 6), before=self.pct_label)
-            self._pbar_shown = True
-        elif not on and self._pbar_shown:
-            self._pbar.pack_forget()
+        # v0.10.1 (PG1): the progress shows on the line under the toolbar; the status bar keeps only the percentage
+        if not on:
             self.pct_label.configure(text="")
+        if self._pbar_shown:
+            self._pbar.pack_forget()
             self._pbar_shown = False
 
     def _show_open_link(self, on: bool):
@@ -5806,9 +7496,138 @@ class App(tk.Tk):
         else:
             self._open_link.pack_forget()
 
+    # PROGRESS LINE AND ACTIVITY DOTS (v0.10.1 · PG1) ────────────────
+    def _build_progress_line(self):
+        C = COLORS
+        self._pl = tk.Canvas(self, height=self.px(PROGRESS_LINE_PX), bg=C["border"], highlightthickness=0, bd=0)
+        self._pl.grid(row=1, column=0, sticky="ew")
+        self._pl.bind("<Configure>", lambda e: self._draw_progress_line())
+        self._jobs = {}                  # key → {"tab": int|None, "pct": float|None, "t": started}
+        self._pl_flash = None            # None | ("done", until) | ("fail", None)
+        self._pl_after = None            # the one animation timer (cancelled in Tcl on close)
+        self._pl_phase = 0
+        self._log_unread = None          # None | "info" | "warn" | "error"
+        self._anim_on = windows_animations_on()
+        n = self.px(9)
+        self._dot_img = {"": self._make_dot(n, None)}
+        for name, color in (("blue", C["accent"]), ("amber", C["warning"]), ("red", C["error"])):
+            self._dot_img[name] = self._make_dot(n, color)
+        self._dots_shown = {}
+
+    def _make_dot(self, size: int, color):
+        """A round dot as a PhotoImage (transparent outside); color None = a blank image of the same size."""
+        img = tk.PhotoImage(width=size, height=size)
+        if color:
+            r = (size - 1) / 2
+            for y in range(size):
+                xs = [x for x in range(size) if (x - r) ** 2 + (y - r) ** 2 <= (r + 0.2) ** 2]
+                if xs:
+                    img.put(color, to=(xs[0], y, xs[-1] + 1, y + 1))
+        return img
+
+    def _job_start(self, key: str, tab=None, determinate: bool = False):
+        """A long job began (call on the Tk thread; workers use _post)."""
+        self._jobs[key] = {"tab": tab, "pct": 0.0 if determinate else None, "t": time.time()}
+        self._pl_flash = None
+        if hasattr(self, "_log_run"):
+            self._log_run += 1                   # v0.10.1 (LG1): "This run only" starts here
+        self._kick_activity()
+
+    def _job_progress(self, key: str, pct: float):
+        j = self._jobs.get(key)
+        if j is not None:
+            j["pct"] = max(0.0, min(100.0, float(pct)))
+            self._draw_progress_line()
+
+    def _job_end(self, key: str, ok: bool = True):
+        if self._jobs.pop(key, None) is None:
+            return
+        if not self._jobs:
+            self._pl_flash = ("done", time.time() + DONE_FLASH_S) if ok else ("fail", None)
+        self._kick_activity()
+
+    def _kick_activity(self):
+        self._draw_progress_line()
+        self._update_tab_dots()
+        if self._pl_after is None:
+            self._pl_after = self.after(60, self._activity_tick)
+
+    def _activity_tick(self):
+        self._pl_after = None
+        self._pl_phase += 1
+        self._draw_progress_line()
+        self._update_tab_dots()
+        state = progress_line_state(self._jobs, self._pl_flash, time.time())[0]
+        if state == "idle" and self._pl_flash and self._pl_flash[0] == "done":
+            self._pl_flash = None
+        if self._jobs or (self._pl_flash and self._pl_flash[0] == "done"):
+            try:
+                self._pl_after = self.after(60, self._activity_tick)
+            except tk.TclError:
+                pass
+
+    def _draw_progress_line(self):
+        if not hasattr(self, "_pl"):
+            return
+        C = COLORS
+        cv = self._pl
+        cv.delete("all")
+        w, h = cv.winfo_width(), cv.winfo_height()
+        state, pct = progress_line_state(self._jobs, self._pl_flash, time.time())
+        if state == "bar":
+            cv.create_rectangle(0, 0, int(w * (pct or 0) / 100), h, fill=C["accent"], width=0)
+        elif state == "slide":
+            seg = max(self.px(60), w // 5)
+            if self._anim_on:
+                x = (self._pl_phase * self.px(14)) % (w + seg) - seg
+            else:
+                x = (w - seg) // 2                       # 'Show animations' off: a still segment
+            cv.create_rectangle(x, 0, x + seg, h, fill=C["accent"], width=0)
+        elif state == "done":
+            cv.create_rectangle(0, 0, w, h, fill=C["success"], width=0)
+        elif state == "fail":
+            cv.create_rectangle(0, 0, w, h, fill=C["error"], width=0)
+
+    def _update_tab_dots(self):
+        if not hasattr(self, "notebook") or not hasattr(self, "_dot_img"):
+            return
+        dots = tab_dots(self._jobs, self._log_unread, self.TAB_LOG)
+        blink_off = self._anim_on and (self._pl_phase * 60 // BLINK_MS) % 2 == 1
+        for i in range(len(TAB_NAMES_LY1)):
+            kind = dots.get(i, "")
+            if kind == "blue" and blink_off:
+                kind = ""
+            if self._dots_shown.get(i) != kind:
+                try:
+                    self.notebook.tab(i, image=self._dot_img[kind], compound="right")
+                except tk.TclError:
+                    continue
+                self._dots_shown[i] = kind
+
+    def _on_tab_changed_activity(self):
+        """Opening the Log reads what was new there: its dot and a red line go away."""
+        if self._tab_index() == self.TAB_LOG:
+            self._log_unread = None
+            if self._pl_flash and self._pl_flash[0] == "fail":
+                self._pl_flash = None
+            self._draw_progress_line()
+            self._update_tab_dots()
+
+    def _log_note(self, tag: str):
+        """A log line was added: mark the Log tab unless it is open (error > warn > info)."""
+        if not hasattr(self, "_jobs") or self._tab_index() == self.TAB_LOG:
+            return
+        level = {"error": "error", "warn": "warn"}.get(tag, "info")
+        rank = {None: 0, "info": 1, "warn": 2, "error": 3}
+        if rank[level] > rank[self._log_unread]:
+            self._log_unread = level
+            self._update_tab_dots()
+            if level == "info" and self._jobs and self._pl_after is None:
+                self._kick_activity()
+
     def _show_update_link(self, version: str, url: str):
         self._update_url = url
-        self._update_link.configure(text=f"⬆ Update available: v{version}")
+        self._update_link.configure(text=t_('link.update_available_v_version', version=version))
         self._update_link.pack(side="right", padx=(0, 10), before=self._last_cost_lbl)
 
     # ── Divider (G1 11b) ─────────────────────────────────────────────
@@ -5867,7 +7686,7 @@ class App(tk.Tk):
         self.bind_all("<Control-o>", lambda e: self._browse())
         self.bind_all("<Control-Return>", lambda e: self._start(sample=False))
         self.bind_all("<Escape>", lambda e: self._cancel() if self.is_translating else None)
-        for i in range(4):
+        for i in range(len(TAB_NAMES_LY1)):                                  # v0.10.1 (LY1): Ctrl+1…6
             self.bind_all(f"<Control-Key-{i + 1}>", lambda e, k=i: self.notebook.select(k))
         self.bind_all("<Control-s>", lambda e: self._save_log() if self._current_tab_name() == "log" else None)
         self.bind_all("<F1>", lambda e: self._show_help())
@@ -5896,14 +7715,13 @@ class App(tk.Tk):
         if values:
             self._model_combo_var.set(values[idx])
         self._update_model_tip()
-        when = (datetime.fromtimestamp(self.catalog.models_fetched_at).strftime("%d %b %H:%M")
-                if self.catalog.models_fetched_at else "never")
-        pwhen = (datetime.fromtimestamp(self.catalog.prices_fetched_at).strftime("%d %b %H:%M")
-                 if self.catalog.prices_fetched_at else "never")
+        when = (date_ui(datetime.fromtimestamp(self.catalog.models_fetched_at), "%d %b %H:%M")
+                if self.catalog.models_fetched_at else t_('fill_model_combo.never'))
+        pwhen = (date_ui(datetime.fromtimestamp(self.catalog.prices_fetched_at), "%d %b %H:%M")
+                 if self.catalog.prices_fetched_at else t_('fill_model_combo.never'))
         self._catalog_status.set(
-            f"Models: {len(self._model_ids)} · {self.catalog.models_source} · updated {when}\n"
-            f"Prices: {self.catalog.prices_source} · updated {pwhen}"
-            + ("\nOverride: pricing.json is active" if self.catalog.override else ""))
+            t_('fill_model_combo.models_p0_p1_updated_when_prices', p0=len(self._model_ids), p1=source_ui(self.catalog.models_source), when=when, p2=source_ui(self.catalog.prices_source), pwhen=pwhen)
+            + (t_('fill_model_combo.override_pricing_json_is_active') if self.catalog.override else ""))
 
     def _on_model_selected(self, event=None):
         idx = self._model_combo.current()
@@ -5914,27 +7732,27 @@ class App(tk.Tk):
     def _update_model_tip(self):
         if getattr(self, "_model_tip", None):
             self._model_tip.text = (self.catalog.long_label(self.claude_model.get())
-                                    + "\n\nLabel: price per million tokens input/output · context · ★ recommended")
+                                    + t_('model_tip.label_price_per_million_tokens_input'))
 
     def _refresh_catalog(self, force: bool):
         def work():
             msgs = []
             if force or self.catalog.prices_stale():
                 ok = self.catalog.refresh_prices()
-                msgs.append("prices updated from anthropic.com" if ok else "price fetch failed (using cached/built-in)")
+                msgs.append(t_('refresh_catalog.prices_updated_from_anthropic_com') if ok else t_('refresh_catalog.price_fetch_failed_using_cached_built'))
             if self._api_key.strip() and (force or self.catalog.models_stale()):
                 try:
                     self.catalog.refresh_models(self._api_key)
-                    msgs.append(f"{len(self.catalog.models)} models read from the API")
+                    msgs.append(t_('refresh_catalog.p0_models_read_from_the_api', p0=len(self.catalog.models)))
                 except Exception as e:
-                    msgs.append(f"model list fetch failed: {_err(e)}")
+                    msgs.append(t_('refresh_catalog.model_list_fetch_failed_p0', p0=_err(e)))
             elif not self._api_key.strip():
-                msgs.append("no API key — model list not refreshed")
+                msgs.append(t_('refresh_catalog.no_api_key_model_list_not'))
 
             def done():
                 self._fill_model_combo()
                 self._refresh_cost()
-                self._log("Catalog: " + "; ".join(msgs), "info")
+                self._log(t_('done.catalog') + "; ".join(msgs), "info")
             self._post(done)
         self._catalog_status.set("refreshing…")
         threading.Thread(target=work, daemon=True).start()
@@ -5944,10 +7762,12 @@ class App(tk.Tk):
     def _update_options_summary(self):
         if not hasattr(self, "_opt_summary"):
             return
-        parts = [f"batch {self._int(self.batch_size, 25, 5, 60)}", f"{self._int(self.workers, 5, 1, 8)} workers",
-                 f"cues {'on' if self.translate_cues.get() else 'off'}",
-                 f"AI notice {'on' if self.notice_on.get() else 'off'}",
-                 "save next to source" if self.same_folder.get() else "ask where to save"]
+        on, off = t_('options_summary.on'), t_('options_summary.off')
+        parts = [t_('options_summary.batch_n', n=self._int(self.batch_size, 25, 5, 60)),
+                 t_('options_summary.n_workers', n=self._int(self.workers, 5, 1, 8)),
+                 t_('options_summary.cues_p0', p0=on if self.translate_cues.get() else off),
+                 t_('options_summary.ai_notice_p0', p0=on if self.notice_on.get() else off),
+                 t_('options_summary.save_next_to_source') if self.same_folder.get() else t_('options_summary.ask_where_to_save')]
         self._opt_summary.configure(text=" · ".join(parts))
 
     def _output_name(self) -> str:
@@ -5960,17 +7780,22 @@ class App(tk.Tk):
         if not hasattr(self, "_out_line"):
             return
         name = self._output_name()
-        self._out_line.configure(text=f"Output: {middle_ellipsis(name, 64)}" if name else "")
+        # v0.10.1 (LY1): one line in the 300 px Translate panel; the full name is in the tooltip
+        self._out_line.configure(text=t_('output_line.output_p0', p0=middle_ellipsis(name, 38)) if name else "")
+        if getattr(self, "_out_tip", None) is None:
+            self._out_tip = Tooltip(self._out_line, "")
+        self._out_tip.text = name
 
     # ── Cost ─────────────────────────────────────────────────────────
 
     def _refresh_cost(self, exact: bool = False):
         if not hasattr(self, "_cost_main"):
             return
+        self.after_idle(self._update_overview)      # v0.10.1 (LY1): the Translate card shows target and cost
         if not self.source_blocks or self.engine.get() != "claude":
-            self._cost_main.configure(text="free" if self.engine.get() != "claude" else "—", fg=COLORS["text_dim"])
-            self._cost_detail.configure(text="MyMemory has no cost" if self.engine.get() != "claude"
-                                        else "open a subtitle")
+            self._cost_main.configure(text=t_('refresh_cost.free') if self.engine.get() != "claude" else "—", fg=COLORS["text_dim"])
+            self._cost_detail.configure(text=t_('refresh_cost.mymemory_has_no_cost') if self.engine.get() != "claude"
+                                        else t_('refresh_cost.open_a_subtitle'))
             self._cost_method.configure(text="")
             return
         args = dict(blocks=self.source_blocks, model_id=self.claude_model.get(), catalog=self.catalog,
@@ -5980,7 +7805,7 @@ class App(tk.Tk):
                     src_label=_LANG_LABEL.get(self.source_lang.get(), self.source_lang.get()),
                     tgt_label=_LANG_LABEL.get(self.target_lang.get(), self.target_lang.get()))
         if exact:
-            self._cost_method.configure(text="counting…")
+            self._cost_method.configure(text=t_('refresh_cost.counting'))
 
             def work():
                 est = estimate_cost(exact=True, **args)
@@ -5995,19 +7820,19 @@ class App(tk.Tk):
         self._last_est = est
         total = est.get("total_cost")
         if total is None:
-            self._cost_main.configure(text="price unknown", fg=COLORS["warning"])
+            self._cost_main.configure(text=t_('cost.price_unknown'), fg=COLORS["warning"])
         else:
             self._cost_main.configure(
                 text=f"~{format_usd(total)}",
                 fg=COLORS["yellow"] if total < 0.50 else COLORS["error"])
         p = est["price"]
-        price_s = (f"{_short_price(p['input'])}/{_short_price(p['output'])} per MTok ({p['source']})"
-                   if p["input"] is not None else "no price found")
-        detail = f"{est['input_tokens']:,} in · {est['output_tokens']:,} out tokens · {price_s}"
+        price_s = (t_('cost.p0_p1_per_mtok_p2', p0=_short_price(p['input']), p1=_short_price(p['output']), p2=source_ui(p['source']))
+                   if p["input"] is not None else t_('cost.no_price_found'))
+        detail = t_('cost.p0_in_p1_out_tokens_price', p0=est['input_tokens'], p1=est['output_tokens'], price_s=price_s)
         if self.context_blocks:
-            detail += " · +context"
+            detail += t_('cost.context')
         self._cost_detail.configure(text=detail)
-        self._cost_method.configure(text="exact input" if est.get("method") == "exact" else "approx.")
+        self._cost_method.configure(text=t_('cost.exact_input') if est.get("method") == "exact" else t_('cost.approx'))
 
     # ── Dialogs ──────────────────────────────────────────────────────
 
@@ -6044,10 +7869,33 @@ class App(tk.Tk):
             Tooltip(c, tip)
         return c
 
+    def _ui_language_changed(self):
+        """UI1: the choice is saved at once; it applies at the next start, so Restart now shows when it changes
+        the language."""
+        save_config({"ui_language": self.ui_language.get()})
+        if srt_i18n.resolve_language(self.ui_language.get()) != srt_i18n.language():
+            self._ui_restart.pack(side="left", padx=(12, 0))
+        else:
+            self._ui_restart.pack_forget()
+
+    def _restart_app(self):
+        """UI1: close (settings saved as on every close) and start the app again. Not while a job runs."""
+        if self._jobs or self.is_translating:
+            messagebox.showinfo(t_('settings.restart_now'), t_('settings.finish_or_stop_the_running_job'),
+                                parent=self._settings_dlg if self._settings_dlg else self)
+            return
+        cmd = [sys.executable] if IS_FROZEN else [sys.executable, str(Path(__file__).resolve())]
+        self._on_close()
+        try:
+            subprocess.Popen(cmd, cwd=str(APP_DIR), close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        except OSError as e:
+            print("restart failed:", e)
+
     def _choice(self, parent, label, var, options, width=34):
         r = tk.Frame(parent, bg=COLORS["bg_card"])
         r.pack(fill="x", padx=20, pady=3)
-        tk.Label(r, text=label, width=16, anchor="w", font=FONTS["small"], fg=COLORS["text_dim"],
+        tk.Label(r, text=label, width=19, anchor="w", font=FONTS["small"], fg=COLORS["text_dim"],   # UI1: 19 for PT/ES
                  bg=COLORS["bg_card"]).pack(side="left")
         keys = [k for k, _ in options]
         cb = ttk.Combobox(r, values=[l for _, l in options], state="readonly", width=width,
@@ -6059,10 +7907,10 @@ class App(tk.Tk):
         return cb
 
     def _show_options(self):
-        dlg = self._dialog("Options", 540, 440)
+        dlg = self._dialog(t_('options.options'), 540, 440)
         dlg.resizable(False, False)
         C = COLORS
-        self._section(dlg, "TRANSLATION")
+        self._section(dlg, t_('options.translation'))
         r1 = tk.Frame(dlg, bg=C["bg_card"])
         r1.pack(fill="x", padx=20, pady=(0, 6))
 
@@ -6073,27 +7921,25 @@ class App(tk.Tk):
                            highlightthickness=1)
             _no_wheel(s)
             return s
-        tk.Label(r1, text="Batch size", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        tk.Label(r1, text=t_('options.batch_size'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
         sp1 = spin(r1, self.batch_size, 5, 60, 5)
         sp1.pack(side="left", padx=(6, 18))
-        tk.Label(r1, text="Workers", font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        tk.Label(r1, text=t_('options.workers'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
         sp2 = spin(r1, self.workers, 1, 8, 1)
         sp2.pack(side="left", padx=(6, 0))
-        Tooltip(sp1, "Blocks per API call (5–60). Suggested automatically from the average line length.")
-        Tooltip(sp2, "Simultaneous API calls (1–8). More is faster but can hit rate limits; the app retries.")
-        self._check(dlg, "Translate hearing-impaired cues  [door slams]  (laughs)  APPLAUSE", self.translate_cues,
-                    "Cue lines are translated and keep their bracket or capital style. Untick to leave them as they are.")
-        self._section(dlg, "OUTPUT")
-        self._check(dlg, "Save next to the source file (skip the Save dialog)", self.same_folder,
-                    "Output name: source name without its language tag + target code, e.g. Movie.pt-BR.srt.\n"
-                    "Unticked: a Save dialog opens in the last folder you used.")
-        self._check(dlg, "Add a 'translated by AI' line at the start of the subtitle", self.notice_on,
-                    "A short block in the target language, e.g. 'Legendas traduzidas por IA (Claude Haiku 5.5)'.\n"
-                    "Text and duration: Settings → Output.")
-        self._section(dlg, "SAMPLE")
-        self._choice(dlg, "Sample from", self.sample_from, [("middle", "the middle (busiest dialogue)"),
-                                                           ("start", "the start")], width=28)
-        self._flat_btn(dlg, "  Close  ", lambda: (dlg.destroy(), self._sync_sample_combo()), primary=True,
+        Tooltip(sp1, t_('options.blocks_per_api_call_5_60'))
+        Tooltip(sp2, t_('options.simultaneous_api_calls_1_8_more'))
+        self._check(dlg, t_('options.translate_hearing_impaired_cues_door_slams'), self.translate_cues,
+                    t_('options.cue_lines_are_translated_and_keep'))
+        self._section(dlg, t_('options.output'))
+        self._check(dlg, t_('options.save_next_to_the_source_file'), self.same_folder,
+                    t_('options.output_name_source_name_without_its'))
+        self._check(dlg, t_('options.add_a_translated_by_ai_line'), self.notice_on,
+                    t_('options.a_short_block_in_the_target'))
+        self._section(dlg, t_('options.sample'))
+        self._choice(dlg, t_('options.sample_from'), self.sample_from, [("middle", t_('options.the_middle_busiest_dialogue')),
+                                                           ("start", t_('options.the_start'))], width=28)
+        self._flat_btn(dlg, t_('options.close'), lambda: (dlg.destroy(), self._sync_sample_combo()), primary=True,
                        padx=20, pady=5).pack(side="bottom", pady=14)
 
     def _sync_sample_combo(self):
@@ -6104,11 +7950,12 @@ class App(tk.Tk):
             self._settings_dlg.lift()
             return
         C = COLORS
-        dlg = self._dialog("Settings", 640, 580)
+        dlg = self._dialog(t_('settings.settings'), 640, 680)          # v0.10.1: RT1 section, UI1 language row
         dlg.minsize(self.px(580), self.px(520))
         self._settings_dlg = dlg
         nb = ttk.Notebook(dlg, style="T.TNotebook")
         nb.pack(fill="both", expand=True, padx=0, pady=(6, 0))
+        self._settings_nb = nb
 
         def page(title):
             f = tk.Frame(nb, bg=C["bg_card"])
@@ -6116,32 +7963,32 @@ class App(tk.Tk):
             return f
 
         # GENERAL
-        p = page("General")
-        self._section(p, "CLAUDE API KEY")
+        p = page(t_('settings.tab_general'))
+        self._section(p, t_('settings.claude_api_key'))
         row = tk.Frame(p, bg=C["bg_card"])
         row.pack(fill="x", padx=20)
         self.key_display = tk.Label(row, text=self._mask_key(self._api_key), font=FONTS["mono_sm"],
                                     bg=C["key_bg"], fg=C["text_dim"], anchor="w", padx=8, pady=5,
                                     highlightbackground=C["border"], highlightthickness=1)
         self.key_display.pack(side="left", fill="x", expand=True)
-        self._flat_btn(row, "✎  Edit", self._edit_key, font=FONTS["tiny"], padx=10, pady=5).pack(side="right", padx=(6, 0))
-        tk.Label(p, text="Stored only on this computer, sent only to api.anthropic.com.", font=FONTS["tiny"],
+        self._flat_btn(row, t_('settings.edit'), self._edit_key, font=FONTS["tiny"], padx=10, pady=5).pack(side="right", padx=(6, 0))
+        tk.Label(p, text=t_('settings.stored_only_on_this_computer_sent'), font=FONTS["tiny"],
                  fg=C["text_dim"], bg=C["bg_card"], anchor="w").pack(fill="x", padx=20, pady=(3, 0))
-        self._link(p, "Get a key at console.anthropic.com",
+        self._link(p, t_('settings.get_a_key_at_console_anthropic'),
                    lambda: webbrowser.open("https://console.anthropic.com")).pack(anchor="w", padx=20, pady=(2, 0))
-        self._section(p, "MODELS AND PRICES")
+        self._section(p, t_('settings.models_and_prices'))
         row2 = tk.Frame(p, bg=C["bg_card"])
         row2.pack(fill="x", padx=20)
         tk.Label(row2, textvariable=self._catalog_status, font=FONTS["tiny"], fg=C["text"], bg=C["bg_card"],
                  anchor="w", justify="left").pack(side="left", fill="x", expand=True)
-        self._flat_btn(row2, "↻  Refresh now", lambda: self._refresh_catalog(force=True), font=FONTS["tiny"],
+        self._flat_btn(row2, t_('settings.refresh_now'), lambda: self._refresh_catalog(force=True), font=FONTS["tiny"],
                        pady=4).pack(side="right")
         # v0.9.1 (X10): status, the path on one line (full path in the tooltip), Open folder / Copy path
         pf = PRICING_OVERRIDE_PATH
         n_over = len(self.catalog.override)
-        pstate = (f"found, {n_over} model(s)" if n_over else "found but not readable (see the Help)"
-                  if pf.exists() else "not present")
-        tk.Label(p, text=f"Price override file (optional): {pstate}", font=FONTS["tiny"],
+        pstate = (t_('settings.found_n_models', n=n_over) if n_over else t_('settings.found_but_not_readable_see_the')
+                  if pf.exists() else t_('settings.not_present'))
+        tk.Label(p, text=t_('settings.price_override_file_optional_pstate', pstate=pstate), font=FONTS["tiny"],
                  fg=C["text"] if n_over else C["text_dim"], bg=C["bg_card"],
                  anchor="w").pack(fill="x", padx=20, pady=(6, 0))
         prow = tk.Frame(p, bg=C["bg_card"])
@@ -6150,26 +7997,30 @@ class App(tk.Tk):
                           bg=C["bg_card"], anchor="w")
         plabel.pack(side="left")
         Tooltip(plabel, str(pf))
-        self._link(prow, "Copy path", lambda: self._copy_text(str(pf), "Path copied")).pack(side="right")
-        self._link(prow, "Open folder", lambda: self._open_path_folder(pf)).pack(side="right", padx=(0, 12))
-        self._section(p, "WINDOW")
-        self._link(p, "Reset layout (divider back to the default position)", self.reset_layout,
+        self._link(prow, t_('settings.copy_path'), lambda: self._copy_text(str(pf), t_('settings.path_copied'))).pack(side="right")
+        self._link(prow, t_('statusbar.open_folder'), lambda: self._open_path_folder(pf)).pack(side="right", padx=(0, 12))
+        self._section(p, t_('settings.window'))
+        lang_cb = self._choice(p, t_('settings.interface_language'), self.ui_language, ui_language_choices(), width=26)
+        self._ui_lang_combo = lang_cb
+        self._ui_restart = self._link(lang_cb.master, t_('settings.restart_now'), self._restart_app)
+        Tooltip(lang_cb, t_('settings.interface_language_tip'))
+        lang_cb.bind("<<ComboboxSelected>>", lambda e: self._ui_language_changed(), add="+")
+        self._link(p, t_('settings.reset_layout_divider_back_to_the'), self.reset_layout,
                    font=FONTS["small"]).pack(anchor="w", padx=20)
-        self._check(p, "Dark title bar (matches the app; Windows 10 and 11)", self.dark_title,
-                    "Draws the window's title bar dark instead of light grey. Windows 11 uses the toolbar colour.",
+        self._check(p, t_('settings.dark_title_bar_matches_the_app'), self.dark_title,
+                    t_('settings.draws_the_window_s_title_bar'),
                     command=self._apply_dark_title)
-        self._section(p, "UPDATES")
+        self._section(p, t_('settings.updates'))
         urow = tk.Frame(p, bg=C["bg_card"])
         urow.pack(fill="x")
-        c = tk.Checkbutton(urow, text="Check for updates at start (at most once a day)", variable=self.check_updates,
+        c = tk.Checkbutton(urow, text=t_('settings.check_for_updates_at_start_at'), variable=self.check_updates,
                            font=FONTS["small"], fg=C["text"], bg=C["bg_card"], selectcolor=C["bg_input"],
                            activebackground=C["bg_card"], activeforeground=C["text_bright"], anchor="w",
                            cursor="hand2")
         c.pack(side="left", padx=(16, 0))
-        Tooltip(c, "Asks GitHub for the latest release. Nothing else is sent. A newer version shows a link "
-                   "in the status bar; nothing is downloaded or installed.")
-        self._link(urow, "Check now", lambda: self._check_for_updates(manual=True)).pack(side="right", padx=20)
-        self._section(p, "VIDEO TOOLS (FFMPEG)")
+        Tooltip(c, t_('settings.asks_github_for_the_latest_release'))
+        self._link(urow, t_('settings.check_now'), lambda: self._check_for_updates(manual=True)).pack(side="right", padx=20)
+        self._section(p, t_('settings.video_tools_ffmpeg'))
         frow = tk.Frame(p, bg=C["bg_card"])
         frow.pack(fill="x", padx=20)
         self._ff_status = tk.Label(frow, text="", font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w")
@@ -6177,61 +8028,66 @@ class App(tk.Tk):
         self._ff_tip = Tooltip(self._ff_status, "")
         frow2 = tk.Frame(p, bg=C["bg_card"])
         frow2.pack(fill="x", padx=20, pady=(4, 0))
-        self._link(frow2, "Choose ffmpeg.exe…", self._choose_ffmpeg, font=FONTS["small"]).pack(side="left")
-        self._link(frow2, f"Download (about {srt_media.FFMPEG_SIZE / 1e6:.0f} MB)…",
-                   lambda: self._download_ffmpeg(lambda ff: None), font=FONTS["small"]).pack(side="left", padx=(16, 0))
-        self._link(frow2, "Check", self._update_ff_status, font=FONTS["small"]).pack(side="left", padx=(16, 0))
-        tk.Label(p, text="Needed for sync to the video and for subtitles inside MKV/MP4. Looked for in this order: "
-                         "the file chosen here, the app's download folder, the PATH.",
+        self._link(frow2, t_('settings.choose_ffmpeg_exe'), self._choose_ffmpeg, font=FONTS["small"]).pack(side="left")
+        if srt_media.CAN_DOWNLOAD:
+            self._link(frow2, t_('settings.download_about_p0_0f_mb', p0=srt_media.FFMPEG_SIZE / 1e6),
+                       lambda: self._download_ffmpeg(lambda ff: None), font=FONTS["small"]).pack(side="left", padx=(16, 0))
+        else:                                    # LX1: no download on Linux / macOS
+            tk.Label(frow2, text=t_('ensure_ffmpeg.install_it_with_your_package_manager'), font=FONTS["tiny"],
+                     fg=C["text_dim"], bg=C["bg_card"]).pack(side="left", padx=(16, 0))
+        self._link(frow2, t_('select_sync_method.check'), self._update_ff_status, font=FONTS["small"]).pack(side="left", padx=(16, 0))
+        tk.Label(p, text=t_('settings.needed_for_sync_to_the_video'),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(560)).pack(fill="x", padx=20, pady=(4, 0))
         self._update_ff_status()
 
         # OUTPUT
-        p = page("Output")
-        self._section(p, "FINISHED TRANSLATION")
-        self._check(p, "Show a message when a translation finishes", self.finish_message,
-                    "The message shows the saved file, flagged blocks and the real cost.\n"
-                    "A failed save is always reported, even with this off.")
-        self._section(p, "FILE")
-        self._choice(p, "Output format", self.output_format, OUTPUT_FORMATS)
-        self._choice(p, "Encoding", self.output_enc, OUTPUT_ENCODINGS)
-        tk.Label(p, text="UTF-8 with BOM works with every player and TV. 'Same as the source' falls back to it "
-                         "when the source encoding cannot hold the translated text (e.g. Thai into cp1252).",
+        p = page(t_('settings.tab_output'))
+        self._section(p, t_('settings.finished_translation'))
+        self._check(p, t_('settings.show_a_message_when_a_translation'), self.finish_message,
+                    t_('settings.the_message_shows_the_saved_file'))
+        self._section(p, t_('settings.file'))
+        self._choice(p, t_('settings.output_format'), self.output_format, OUTPUT_FORMATS)
+        self._choice(p, t_('convert_tab.encoding'), self.output_enc, OUTPUT_ENCODINGS)
+        tk.Label(p, text=t_('settings.utf_8_with_bom_works_with'),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(560)).pack(fill="x", padx=20, pady=(2, 0))
-        self._section(p, "SYNC CHECK")
-        self._check(p, "Check the timing when a subtitle is opened", self.sync_check_on_load,
-                    "Compares it with the context file or with another subtitle of the same film next to it\n"
-                    "(Movie.pt.srt for Movie.en.srt). It only reports; it never changes anything.")
-        self._section(p, "AI NOTICE")
-        self._check(p, "Add a 'translated by AI' line to the subtitle", self.notice_on)
+        self._section(p, t_('settings.right_to_left_targets_hebrew_arabic'))                     # v0.10.1 (RT1)
+        self._check(p, t_('settings.add_direction_marks_when_a_right'), self.rtl_on,
+                    t_('settings.many_players_show_the_full_stop'))
+        self._choice(p, t_('settings.method'), self.rtl_method, RTL_METHODS)
+        tk.Label(p, text=t_('settings.smart_wraps_each_line_in_direction'),
+                 font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
+                 wraplength=self.px(560)).pack(fill="x", padx=20, pady=(2, 0))
+        self._section(p, t_('settings.sync_check'))
+        self._check(p, t_('settings.check_the_timing_when_a_subtitle'), self.sync_check_on_load,
+                    t_('settings.compares_it_with_the_context_file'))
+        self._section(p, t_('settings.ai_notice'))
+        self._check(p, t_('settings.add_a_translated_by_ai_line'), self.notice_on)
         r = tk.Frame(p, bg=C["bg_card"])
         r.pack(fill="x", padx=20, pady=(4, 0))
-        tk.Label(r, text="Text", width=16, anchor="w", font=FONTS["small"], fg=C["text_dim"],
+        tk.Label(r, text=t_('settings.text'), width=16, anchor="w", font=FONTS["small"], fg=C["text_dim"],
                  bg=C["bg_card"]).pack(side="left")
         tk.Entry(r, textvariable=self.notice_text, font=FONTS["small"], bg=C["bg_input"], fg=C["text"],
                  insertbackground=C["text"], relief="flat", highlightbackground=C["border"],
                  highlightthickness=1).pack(side="left", fill="x", expand=True, ipady=2)
         r = tk.Frame(p, bg=C["bg_card"])
         r.pack(fill="x", padx=20, pady=(4, 0))
-        tk.Label(r, text="Seconds on screen", width=16, anchor="w", font=FONTS["small"], fg=C["text_dim"],
+        tk.Label(r, text=t_('settings.seconds_on_screen'), width=16, anchor="w", font=FONTS["small"], fg=C["text_dim"],
                  bg=C["bg_card"]).pack(side="left")
         tk.Spinbox(r, from_=2, to=10, textvariable=self.notice_secs, width=4, font=FONTS["small"],
                    bg=C["bg_input"], fg=C["text"], buttonbackground=C["bg_mid"], relief="flat",
                    highlightbackground=C["border"], highlightthickness=1).pack(side="left")
-        tk.Label(p, text="Empty text = the built-in text in the target language, e.g. "
-                         f"“{notice_text_for(self.target_lang.get(), 'Claude Haiku 5.5')}”. "
-                         "{model} is replaced by the model name.",
+        tk.Label(p, text=t_('settings.empty_text_the_built_in_text', p0=notice_text_for(self.target_lang.get(), 'Claude Haiku 5.5')),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(560)).pack(fill="x", padx=20, pady=(4, 0))
 
         # REPAIR
-        p = page("Repair")
-        self._section(p, "AD AND CREDIT LINES")
-        self._check(p, "Remove ad and credit lines when repairing", self.remove_ads,
-                    "Blocks such as 'Subtitles by …', 'www.OpenSubtitles.org' or 'Subtitulado por …'.")
-        tk.Label(p, text="Extra patterns, one per line (plain words or regular expressions):", font=FONTS["tiny"],
+        p = page(t_('settings.tab_repair'))
+        self._section(p, t_('settings.ad_and_credit_lines'))
+        self._check(p, t_('settings.remove_ad_and_credit_lines_when'), self.remove_ads,
+                    t_('settings.blocks_such_as_subtitles_by_www'))
+        tk.Label(p, text=t_('settings.extra_patterns_one_per_line_plain'), font=FONTS["tiny"],
                  fg=C["text_dim"], bg=C["bg_card"], anchor="w").pack(fill="x", padx=20, pady=(8, 2))
         pat = tk.Text(p, height=6, font=FONTS["mono_sm"], bg=C["bg_input"], fg=C["text"],
                       insertbackground=C["text"], relief="flat", highlightbackground=C["border"],
@@ -6244,9 +8100,9 @@ class App(tk.Tk):
         pat.bind("<KeyRelease>", save_patterns)
 
         # FILES
-        p = page("Files")
-        self._section(p, "FILES")
-        for text in (f"Settings file: {CONFIG_PATH}", self._last_dir_display()):
+        p = page(t_('settings.tab_files'))
+        self._section(p, t_('settings.files'))
+        for text in (t_('settings.settings_file_config_path', CONFIG_PATH=CONFIG_PATH), self._last_dir_display()):
             tk.Label(p, text=text, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
                      wraplength=self.px(560), justify="left").pack(fill="x", padx=20, pady=2)
 
@@ -6255,27 +8111,27 @@ class App(tk.Tk):
             save_config(self._settings_snapshot())
             dlg.destroy()
         dlg.protocol("WM_DELETE_WINDOW", close)
-        self._flat_btn(dlg, "  Close  ", close, primary=True, padx=20, pady=5).pack(side="bottom", pady=12)
+        self._flat_btn(dlg, t_('options.close'), close, primary=True, padx=20, pady=5).pack(side="bottom", pady=12)
 
     def _last_dir_display(self) -> str:
         d = self._last_output_dir
-        return "Last output folder: " + (d if d else "(none yet)")
+        return t_('last_dir_display.last_output_folder') + (d if d else t_('last_dir_display.none_yet'))
 
     def _mask_key(self, key: str) -> str:
         k = key.strip()
         if not k:
-            return "No key set — click Edit to add one"
+            return t_('mask_key.no_key_set_click_edit_to')
         if len(k) <= 8:
             return "•" * len(k)
         return k[:7] + " ••••••••••••••••••••• " + k[-4:]
 
     def _edit_key(self):
-        dlg = self._dialog("Edit Claude API Key", 460, 210)
+        dlg = self._dialog(t_('edit_key.edit_claude_api_key'), 460, 210)
         dlg.resizable(False, False)
         dlg.grab_set()
-        tk.Label(dlg, text="Update Claude API Key", font=FONTS["heading"], fg=COLORS["text_bright"],
+        tk.Label(dlg, text=t_('edit_key.update_claude_api_key'), font=FONTS["heading"], fg=COLORS["text_bright"],
                  bg=COLORS["bg_card"]).pack(pady=(18, 2))
-        tk.Label(dlg, text="Paste your key. Stored locally, sent only to api.anthropic.com.",
+        tk.Label(dlg, text=t_('edit_key.paste_your_key_stored_locally_sent'),
                  font=FONTS["tiny"], fg=COLORS["text_dim"], bg=COLORS["bg_card"]).pack()
         var = tk.StringVar(value=self._api_key)
         ent = tk.Entry(dlg, textvariable=var, show="•", font=FONTS["mono_sm"], bg=COLORS["bg_input"],
@@ -6286,8 +8142,8 @@ class App(tk.Tk):
 
         def toggle():
             ent.configure(show="" if ent.cget("show") else "•")
-            sb2.configure(text="Hide" if not ent.cget("show") else "Show")
-        sb2 = tk.Button(dlg, text="Show", font=FONTS["tiny"], bg=COLORS["bg_input"], fg=COLORS["text_dim"],
+            sb2.configure(text=t_('toggle.hide') if not ent.cget("show") else t_('subtitles_tab.show'))
+        sb2 = tk.Button(dlg, text=t_('subtitles_tab.show'), font=FONTS["tiny"], bg=COLORS["bg_input"], fg=COLORS["text_dim"],
                         relief="flat", cursor="hand2", command=toggle)
         sb2.pack()
 
@@ -6302,8 +8158,8 @@ class App(tk.Tk):
             self._refresh_catalog(force=True)
         br = tk.Frame(dlg, bg=COLORS["bg_card"])
         br.pack(pady=(10, 0))
-        self._flat_btn(br, "Save", save, primary=True, padx=18).pack(side="left", padx=6)
-        self._flat_btn(br, "Cancel", dlg.destroy, dim=True, padx=18).pack(side="left", padx=6)
+        self._flat_btn(br, t_('edit_key.save'), save, primary=True, padx=18).pack(side="left", padx=6)
+        self._flat_btn(br, t_('auto_panel.cancel'), dlg.destroy, dim=True, padx=18).pack(side="left", padx=6)
         ent.bind("<Return>", lambda e: save())
         dlg.wait_window()
 
@@ -6312,22 +8168,24 @@ class App(tk.Tk):
     def _show_text_dialog(self, title, text, w=640, h=560):
         dlg = self._dialog(title, w, h)
         dlg.minsize(420, 320)
-        txt = scrolledtext.ScrolledText(dlg, font=("Consolas", 9), bg=COLORS["bg_dark"], fg=COLORS["text"],
+        txt = scrolledtext.ScrolledText(dlg, font=(MONO, 9), bg=COLORS["bg_dark"], fg=COLORS["text"],
                                         relief="flat", wrap="word", padx=18, pady=14, highlightthickness=0)
         txt.pack(fill="both", expand=True)
         txt.insert("1.0", text)
-        txt.tag_configure("hdr", foreground=COLORS["accent"], font=("Consolas", 9, "bold"))
-        for m in re.finditer(r"^([A-Z][A-Z /()0-9.&-]{3,})\n-{3,}", text, re.MULTILINE):
+        txt.tag_configure("hdr", foreground=COLORS["accent"], font=(MONO, 9, "bold"))
+        for m in re.finditer(r"^([^\W\d_][^\n]{3,})\n-{3,}", text, re.MULTILINE):     # UI1: Ç, Ã, Ñ… too
+            if m.group(1) != m.group(1).upper():
+                continue
             line_no = text[:m.start()].count("\n") + 1
             txt.tag_add("hdr", f"{line_no}.0", f"{line_no}.end")
         txt.configure(state="disabled")
-        self._flat_btn(dlg, "  Close  ", dlg.destroy, primary=True, padx=20, pady=5).pack(pady=(0, 14))
+        self._flat_btn(dlg, t_('options.close'), dlg.destroy, primary=True, padx=20, pady=5).pack(pady=(0, 14))
 
     def _show_help(self):
-        self._show_text_dialog(f"Help — {APP_TITLE}", HELP_TEXT, 720, 680)
+        self._show_text_dialog(t_('help.title', app_title=APP_TITLE), HELP_TEXT, 720, 680)
 
     def _show_engine_help(self):
-        self._show_text_dialog("Translation engines", ENGINE_HELP_TEXT, 640, 560)
+        self._show_text_dialog(t_('toolbar.translation_engines'), ENGINE_HELP_TEXT, 640, 560)
 
     # ── v0.9.1: links, About (X5), updates (X11) ─────────────────────
 
@@ -6337,10 +8195,11 @@ class App(tk.Tk):
         try:
             return bool(webbrowser.open(url))
         except Exception as e:
-            self._log(f"Could not open {url}: {e}", "warn")
+            self._log(t_('open_url.could_not_open_url_e', url=url, e=e), "warn")
             return False
 
-    def _copy_text(self, text: str, note: str = "Copied") -> None:
+    def _copy_text(self, text: str, note: str = None) -> None:
+        note = note or t_('copy_text.copied')
         try:
             self.clipboard_clear()
             self.clipboard_append(text)
@@ -6355,9 +8214,9 @@ class App(tk.Tk):
         except Exception:
             ok = False
         if not ok:
-            self._copy_text(address, "Email address copied")
+            self._copy_text(address, t_('open_mail.email_address_copied'))
             if note_label is not None:
-                note_label.configure(text=f"No mail program found — {address} was copied to the clipboard.")
+                note_label.configure(text=t_('open_mail.no_mail_program_found_address_was', address=address))
         return ok
 
     def _open_path_folder(self, path: Path):
@@ -6369,9 +8228,9 @@ class App(tk.Tk):
             if os.name == "nt":
                 os.startfile(str(folder))
             else:
-                webbrowser.open(folder.as_uri())
+                open_in_file_manager(folder)
         except Exception as e:
-            self._log(f"Could not open the folder: {e}", "warn")
+            self._log(t_('open_path_folder.could_not_open_the_folder_e', e=e), "warn")
 
     def _url_label(self, parent, text, action, bg, font=None, copy_text=""):
         """A clickable link: accent colour, hand cursor, underlined on hover, right-click → Copy link."""
@@ -6383,7 +8242,7 @@ class App(tk.Tk):
         if copy_text:
             menu = tk.Menu(lbl, tearoff=False, bg=COLORS["bg_input"], fg=COLORS["text"],
                            activebackground=COLORS["select"], activeforeground=COLORS["text_bright"])
-            menu.add_command(label="Copy link", command=lambda: self._copy_text(copy_text, "Copied"))
+            menu.add_command(label=t_('url_label.copy_link'), command=lambda: self._copy_text(copy_text))
             lbl.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
         return lbl
 
@@ -6407,7 +8266,7 @@ class App(tk.Tk):
             if copy:
                 menu = tk.Menu(t, tearoff=False, bg=COLORS["bg_input"], fg=COLORS["text"],
                                activebackground=COLORS["select"], activeforeground=COLORS["text_bright"])
-                menu.add_command(label="Copy link", command=lambda c=copy: self._copy_text(c, "Copied"))
+                menu.add_command(label=t_('url_label.copy_link'), command=lambda c=copy: self._copy_text(c))
                 t.tag_bind(tag, "<Button-3>", lambda e, m=menu: m.tk_popup(e.x_root, e.y_root))
         t.tag_configure("link", foreground=COLORS["accent_soft"], font=link_font)
         t.configure(state="disabled")
@@ -6415,7 +8274,7 @@ class App(tk.Tk):
         def fit(_e=None):            # as many lines as the wrapped text needs
             try:
                 n = int(t.count("1.0", "end", "displaylines")[0])
-                if n != int(t.cget("height")):
+                if n != int(str(t.cget("height"))):
                     t.configure(height=max(1, n))
             except (tk.TclError, TypeError):
                 pass
@@ -6429,7 +8288,7 @@ class App(tk.Tk):
             return
         C = COLORS
         bg = C["bg_card"]
-        dlg = self._dialog(f"About {APP_NAME}", 600, 660)
+        dlg = self._dialog(t_('toolbar.about_app_name', APP_NAME=APP_NAME), 600, 660)
         dlg.resizable(False, False)
         self._about_dlg = dlg
         body = tk.Frame(dlg, bg=bg)
@@ -6442,7 +8301,7 @@ class App(tk.Tk):
         names = tk.Frame(head, bg=bg)
         names.pack(side="left")
         tk.Label(names, text=APP_NAME, font=FONTS["title"], fg=C["text_bright"], bg=bg, anchor="w").pack(anchor="w")
-        tk.Label(names, text=f"Version {APP_VERSION.lstrip('v')}", font=FONTS["small"], fg=C["text_dim"], bg=bg,
+        tk.Label(names, text=t_('about.version_p0', p0=APP_VERSION.lstrip('v')), font=FONTS["small"], fg=C["text_dim"], bg=bg,
                  anchor="w").pack(anchor="w")
 
         # labels and values in two columns, so they line up in any font
@@ -6450,15 +8309,15 @@ class App(tk.Tk):
         grid.pack(fill="x", pady=(18, 0))
         note = tk.Label(body, text="", font=FONTS["tiny"], fg=C["warning"], bg=bg, anchor="w")
         repo_short = APP_REPO_URL.replace("https://", "")
-        rows = [("Created by", tk.Label(grid, text=APP_AUTHORS, font=FONTS["small"], fg=C["text"], bg=bg,
+        rows = [(t_('about.created_by'), tk.Label(grid, text=APP_AUTHORS, font=FONTS["small"], fg=C["text"], bg=bg,
                                         anchor="w")),
-                ("Contact", self._url_label(grid, APP_CONTACT, lambda: self._open_mail(APP_CONTACT, note), bg,
+                (t_('about.contact'), self._url_label(grid, APP_CONTACT, lambda: self._open_mail(APP_CONTACT, note), bg,
                                             copy_text=APP_CONTACT)),
-                ("GitHub", self._url_label(grid, repo_short, lambda: self._open_url(APP_REPO_URL), bg,
+                (t_('about.github'), self._url_label(grid, repo_short, lambda: self._open_url(APP_REPO_URL), bg,
                                            copy_text=APP_REPO_URL)),
-                ("Reddit", self._url_label(grid, "r/SRTStudio", lambda: self._open_url(APP_REDDIT), bg,
+                (t_('about.reddit'), self._url_label(grid, "r/SRTStudio", lambda: self._open_url(APP_REDDIT), bg,
                                            copy_text=APP_REDDIT)),
-                ("Licence", tk.Label(grid, text=APP_LICENCE, font=FONTS["small"], fg=C["text"], bg=bg, anchor="w"))]
+                (t_('about.licence'), tk.Label(grid, text=APP_LICENCE, font=FONTS["small"], fg=C["text"], bg=bg, anchor="w"))]
         for r, (label, widget) in enumerate(rows):
             tk.Label(grid, text=label, font=FONTS["small"], fg=C["text_dim"], bg=bg, anchor="w").grid(
                 row=r, column=0, sticky="w", padx=(0, 18), pady=1)
@@ -6471,7 +8330,7 @@ class App(tk.Tk):
         tk.Label(body, text=APP_TAGLINE, font=FONTS["small"], fg=C["text"], bg=bg, anchor="w", justify="left",
                  wraplength=self.px(540)).pack(fill="x")
         sep()
-        tk.Label(body, text="What it does", font=FONTS["small"] + ("bold",), fg=C["text_bright"], bg=bg,
+        tk.Label(body, text=t_('about.what_it_does'), font=FONTS["small"] + ("bold",), fg=C["text_bright"], bg=bg,
                  anchor="w").pack(fill="x", pady=(0, 4))
         bl = tk.Frame(body, bg=bg)
         bl.pack(fill="x")
@@ -6481,33 +8340,33 @@ class App(tk.Tk):
                                                                                        sticky="nw", padx=(4, 8))
             tk.Label(bl, text=text, font=FONTS["small"], fg=C["text"], bg=bg, anchor="w", justify="left",
                      wraplength=self.px(510)).grid(row=r, column=1, sticky="w", pady=1)
-        self._rich_text(body, [("The version history is in CHANGELOG.md and on the ", None, ""),
-                               ("Releases page", lambda: self._open_url(APP_REPO_URL + "/releases"),
+        self._rich_text(body, [(t_('about.the_version_history_is_in_changelog'), None, ""),
+                               (t_('about.releases_page'), lambda: self._open_url(APP_REPO_URL + "/releases"),
                                 APP_REPO_URL + "/releases"), (".", None, "")],
                         bg, C["text_dim"]).pack(fill="x", pady=(12, 0))
         sep()
-        self._rich_text(body, [("Feedback and bug reports are welcome by ", None, ""),
-                               ("email", lambda: self._open_mail(APP_CONTACT, note), APP_CONTACT), (", on ", None, ""),
+        self._rich_text(body, [(t_('about.feedback_and_bug_reports_are_welcome'), None, ""),
+                               ("email", lambda: self._open_mail(APP_CONTACT, note), APP_CONTACT), (t_('about.on'), None, ""),
                                ("r/SRTStudio", lambda: self._open_url(APP_REDDIT), APP_REDDIT),
-                               (" or as a ", None, ""),
-                               ("GitHub issue", lambda: self._open_url(APP_REPO_URL + "/issues"),
+                               (t_('about.or_as_a'), None, ""),
+                               (t_('about.github_issue'), lambda: self._open_url(APP_REPO_URL + "/issues"),
                                 APP_REPO_URL + "/issues"), (".", None, "")],
                         bg, C["text"]).pack(fill="x")
         note.pack(fill="x", pady=(6, 0))
 
         bottom = tk.Frame(dlg, bg=bg)
         bottom.pack(side="bottom", fill="x", padx=26, pady=(6, 18))
-        self._flat_btn(bottom, "  OK  ", dlg.destroy, primary=True, padx=16, pady=5).pack(side="right")
-        self._flat_btn(bottom, "Check for updates", lambda: self._check_for_updates(manual=True),
+        self._flat_btn(bottom, t_('about.ok'), dlg.destroy, primary=True, padx=16, pady=5).pack(side="right")
+        self._flat_btn(bottom, t_('about.check_for_updates'), lambda: self._check_for_updates(manual=True),
                        padx=12, pady=5).pack(side="right", padx=(0, 8))
         info = app_version_info(str(self.tk.call("info", "patchlevel")))
         vi = tk.Frame(dlg, bg=bg)
         vi.pack(side="bottom", fill="x", padx=26, pady=(10, 0))
         tk.Label(vi, text=info.split(" · ", 1)[1] if " · " in info else info, font=FONTS["tiny"],
                  fg=C["text_dim"], bg=bg).pack(side="left")
-        cp = self._link(vi, "Copy", lambda: self._copy_text(info, "Version info copied"), bg=bg)
+        cp = self._link(vi, t_('log_tab.copy'), lambda: self._copy_text(info, t_('about.version_info_copied')), bg=bg)
         cp.pack(side="left", padx=(8, 0))
-        Tooltip(cp, "Copy the version details, e.g. for a bug report")
+        Tooltip(cp, t_('about.copy_the_version_details_e_g'))
         dlg.bind("<Return>", lambda e: dlg.destroy())
         try:
             dlg.update()                 # lets the wrapped sentences find their height first
@@ -6520,7 +8379,7 @@ class App(tk.Tk):
             return
         self._update_busy = True
         if manual:
-            self.status_text.set("Checking for updates…")
+            self.status_text.set(t_('check_for_updates.checking_for_updates'))
 
         def work():
             res = check_latest_release()
@@ -6534,7 +8393,7 @@ class App(tk.Tk):
             save_config({"last_update_check": self._last_update_check})
         cur = APP_VERSION.lstrip("v")
         if res["status"] == "newer":
-            self._log(f"Update available: version {res['version']} ({res['url']})", "accent")
+            self._log(t_('result.update_available_version_p0_p1', p0=res['version'], p1=res['url']), "accent")
             if manual or res["version"] != self._skipped_version:
                 self._show_update_link(res["version"], res["url"])
         elif not manual:
@@ -6543,36 +8402,36 @@ class App(tk.Tk):
             return
         C = COLORS
         if res["status"] == "newer":
-            self.status_text.set(f"Version {res['version']} is available")
+            self.status_text.set(t_('result.version_p0_is_available', p0=res['version']))
 
             def skip():
                 self._skipped_version = res["version"]
                 save_config({"skipped_version": self._skipped_version})
                 self._update_link.pack_forget()
-            self._message_dialog("Check for updates", "A new version is available",
-                                 [("Your version", cur, C["text"]), ("New version", res["version"], C["success"]),
-                                  ("Download", res["url"], C["text_dim"])],
-                                 [("Skip this version", skip, False), ("Close", lambda: None, False),
-                                  ("Open download page", lambda: self._open_url(res["url"]), True)])
+            self._message_dialog(t_('about.check_for_updates'), t_('result.a_new_version_is_available'),
+                                 [(t_('result.your_version'), cur, C["text"]), (t_('result.new_version'), res["version"], C["success"]),
+                                  (t_('ensure_ffmpeg.download'), res["url"], C["text_dim"])],
+                                 [(t_('result.skip_this_version'), skip, False), (t_('save_failed.close'), lambda: None, False),
+                                  (t_('result.open_download_page'), lambda: self._open_url(res["url"]), True)])
         elif res["status"] == "latest":
-            self.status_text.set(f"You have the latest version ({cur})")
-            self._message_dialog("Check for updates", "You have the latest version",
-                                 [("Your version", cur, C["text"]),
-                                  ("Latest release", res["version"], C["text_dim"])], [("OK", lambda: None, True)])
+            self.status_text.set(t_('result.you_have_the_latest_version_cur', cur=cur))
+            self._message_dialog(t_('about.check_for_updates'), t_('result.you_have_the_latest_version'),
+                                 [(t_('result.your_version'), cur, C["text"]),
+                                  (t_('result.latest_release'), res["version"], C["text_dim"])], [("OK", lambda: None, True)])
         elif res["status"] == "none":
-            self.status_text.set("No release published on GitHub yet")
-            self._message_dialog("Check for updates", "No release published yet",
-                                 [("Your version", cur, C["text"]),
-                                  ("GitHub", "No release has been published on GitHub yet.", C["text_dim"])],
-                                 [("Open releases page", lambda: self._open_url(res["url"]), False),
+            self.status_text.set(t_('result.no_release_published_on_github_yet'))
+            self._message_dialog(t_('about.check_for_updates'), t_('result.no_release_published_yet'),
+                                 [(t_('result.your_version'), cur, C["text"]),
+                                  ("GitHub", t_('result.no_release_has_been_published_on'), C["text_dim"])],
+                                 [(t_('result.open_releases_page'), lambda: self._open_url(res["url"]), False),
                                   ("OK", lambda: None, True)])
         else:
-            self.status_text.set("Could not check for updates")
-            self._message_dialog("Check for updates", "Could not check for updates",
-                                 [("Reason", res["error"] or "no answer", C["warning"]),
-                                  ("What to do", "Check the internet connection, or look at the Releases page.",
+            self.status_text.set(t_('result.could_not_check_for_updates'))
+            self._message_dialog(t_('about.check_for_updates'), t_('result.could_not_check_for_updates'),
+                                 [(t_('result.reason'), res["error"] or t_('result.no_answer'), C["warning"]),
+                                  (t_('failed.what_to_do'), t_('result.check_the_internet_connection_or_look'),
                                    C["text"])],
-                                 [("Open releases page", lambda: self._open_url(APP_REPO_URL + "/releases"), False),
+                                 [(t_('result.open_releases_page'), lambda: self._open_url(APP_REPO_URL + "/releases"), False),
                                   ("OK", lambda: None, True)])
 
     # ── Recent files ─────────────────────────────────────────────────
@@ -6582,12 +8441,12 @@ class App(tk.Tk):
         m.delete(0, "end")
         self._recent = prune_recent(self._recent)
         if not self._recent:
-            m.add_command(label="(no recent files)", state="disabled")
+            m.add_command(label=t_('fill_recent_menu.no_recent_files'), state="disabled")
             return
         for p in self._recent:
             m.add_command(label=middle_ellipsis(Path(p).name, 70), command=lambda path=p: self._load_source_file(path))
         m.add_separator()
-        m.add_command(label="Clear list", command=self._clear_recent)
+        m.add_command(label=t_('fill_recent_menu.clear_list'), command=self._clear_recent)
 
     def _clear_recent(self):
         self._recent = []
@@ -6598,7 +8457,7 @@ class App(tk.Tk):
     # ── File handling ────────────────────────────────────────────────
 
     def _browse(self):
-        path = filedialog.askopenfilename(title="Open a subtitle (or a video with subtitles inside)",
+        path = filedialog.askopenfilename(title=t_('browse.open_a_subtitle_or_a_video'),
                                           filetypes=OPEN_ANY_FILETYPES)
         if path:
             self._load_source_file(path)
@@ -6607,46 +8466,141 @@ class App(tk.Tk):
         if self.context_blocks:
             self._clear_context()
         else:
-            path = filedialog.askopenfilename(title="Open context subtitle (same film, another language)",
+            path = filedialog.askopenfilename(title=t_('ctx_action.open_context_subtitle_same_film_another'),
                                               filetypes=OPEN_FILETYPES)
             if path:
                 self._load_context_file(path)
+
+    def _enable_file_drop(self):
+        """v0.10.1 (AF2): files dropped anywhere on the window (WM_DROPFILES; no OLE, no tkinterdnd2)."""
+        try:
+            self.update_idletasks()
+            self._file_drop = FileDrop(hwnd_of(self.winfo_id()), self._on_drop_paths)
+            self._dnd_ok = self._file_drop.active
+        except Exception as e:
+            self._dnd_ok = False
+            self._log(t_('enable_file_drop.drag_and_drop_could_not_be', e=e), "warn")
+        self._update_drop_text()
+
+    def _on_drop_paths(self, paths: list):
+        """Called from the window procedure: the work runs a moment later, outside it, so the questions an open can
+        ask (names, frame rate, how the letters are read) never run inside WM_DROPFILES."""
+        self.after_idle(lambda: self._on_drop_paths_now(list(paths)))
+
+    def _on_drop_paths_now(self, paths: list):
+        """One file → open it (subtitle or video). Several files on Convert / Extract (Several files…) → the list."""
+        if len(paths) > 1 and self._tab_index() == self.TAB_CONVERT:
+            exts = set(convert_input_exts())
+            self._cv_files = [p for p in paths if Path(p).suffix.lower() in exts]
+            self._cv_rows = {}
+            self._cv_set_mode("many")
+            return
+        self._on_drop(paths[0])
 
     def _on_drop(self, path: str):
         p = Path(path)
         if p.suffix.lower() in TEXT_FORMATS or p.suffix.lower() in PICTURE_EXTS or p.suffix.lower() in OPEN_VIDEO_EXTS:
             self._load_source_file(str(p))
         else:
-            messagebox.showwarning("Not a subtitle", f"{p.name} is not a subtitle file the app can open.\n\n"
-                                                      f"Supported: {', '.join(TEXT_FORMATS)}")
+            messagebox.showwarning(t_('drop.not_a_subtitle'), t_('drop.p0_is_not_a_subtitle_file', p0=p.name, p1=', '.join(TEXT_FORMATS)))
 
-    def _read_doc(self, path: str, what: str):
+    def _read_doc(self, path: str, what: str, source: bool = False):
+        """SubDoc or None (the reason has been shown). v0.10.1 (EN1): when the code page is not certain, only the
+        SOURCE open asks (or reuses the choice made for the same bytes); other callers use the best reading."""
+        doc = self._read_doc_plain(path, what)
+        if doc is None or doc.enc_certain:
+            return doc
+        if not source:
+            self._log(t_('read_doc.p0_letters_may_be_read_wrongly', p0=Path(path).name, p1=encoding_display(doc.encoding)), "warn")
+            return doc
+        enc = self._enc_choices.get(doc.raw_sha) or self._ask_encoding(path, doc)
+        if not enc:
+            self._log(t_('read_doc.p0_was_not_opened_how_its', p0=Path(path).name), "info")
+            return None
+        self._enc_choices.pop(doc.raw_sha, None)
+        self._enc_choices[doc.raw_sha] = enc
+        while len(self._enc_choices) > 200:                     # the newest 200 choices are kept
+            self._enc_choices.pop(next(iter(self._enc_choices)))
+        save_config({"encoding_choices": self._enc_choices})
+        if enc != doc.encoding:
+            try:
+                doc2 = load_subtitle(path, fps=doc.fps, encoding=enc)
+            except Exception as e:
+                messagebox.showwarning(t_('read_doc.cannot_open'), f"{Path(path).name}\n\n{e}")
+                return None
+            doc2.raw_sha = doc.raw_sha
+            doc = doc2
+        doc.enc_chosen = True
+        self._log(t_('read_doc.p0_read_as_p1_your_choice', p0=Path(path).name, p1=encoding_display(enc)), "info")
+        return doc
+
+    def _ask_encoding(self, path: str, doc) -> str:
+        """The EN1 question (mock-up approved 2026-11-26): the readings that differ, with a line where they differ.
+        Returns the chosen code page, or '' when the user closes the file."""
+        C = COLORS
+        rows = encoding_choices_differ(doc.enc_candidates)
+        if len(rows) < 2:
+            return doc.encoding
+        dlg = self._dialog(t_('ask_encoding.check_how_the_letters_are_read'), 640, 200 + 92 * len(rows))
+        choice = tk.StringVar(value=rows[0]["enc"])
+        result = {"enc": ""}
+        tk.Label(dlg, text=t_('ask_encoding.which_reading_looks_right'), font=FONTS["heading"], fg=C["text_bright"], bg=C["bg_card"],
+                 anchor="w").pack(fill="x", padx=20, pady=(16, 4))
+        tk.Label(dlg, text=t_('ask_encoding.p0_has_no_encoding_mark_and', p0=Path(path).name), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
+                 justify="left", wraplength=self.px(590)).pack(fill="x", padx=20)
+        for k, r in enumerate(rows):
+            box = tk.Frame(dlg, bg=C["bg_input"], highlightbackground=C["accent"] if k == 0 else C["border"],
+                           highlightthickness=1)
+            box.pack(fill="x", padx=20, pady=(8, 0))
+            top = tk.Frame(box, bg=C["bg_input"])
+            top.pack(fill="x", padx=8, pady=(6, 2))
+            tk.Radiobutton(top, text=r["label"], variable=choice, value=r["enc"], font=FONTS["small"],
+                           fg=C["text_bright"], bg=C["bg_input"], selectcolor=C["bg_card"],
+                           activebackground=C["bg_input"], activeforeground=C["text_bright"]).pack(side="left")
+            words = t_('ask_encoding.p0_common_word_p1', p0=r['words'], p1='s' if r['words'] != 1 else '')
+            fit = (t_('ask_encoding.best_fit_words', words=words) if k == 0 and r["words"] else words if r["words"] else t_('ask_encoding.fits_no_language_well'))
+            tk.Label(top, text=fit, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"]).pack(side="right")
+            tk.Label(box, text=r.get("preview", ""), font=FONTS["mono"], fg=C["text"], bg=C["bg_card"], anchor="w",
+                     padx=8, pady=4).pack(fill="x", padx=8, pady=(0, 8))
+        tk.Label(dlg, text=t_('ask_encoding.the_choice_is_kept_for_this'), font=FONTS["tiny"], fg=C["text_dim"],
+                 bg=C["bg_card"], anchor="e").pack(fill="x", padx=20, pady=(6, 0))
+        br = tk.Frame(dlg, bg=C["bg_card"])
+        br.pack(fill="x", padx=20, pady=12)
+        br.columnconfigure(0, weight=1)
+        self._flat_btn(br, t_('ask_encoding.use_this_reading'), lambda: (result.update(enc=choice.get()), dlg.destroy()),
+                       primary=True, bg=C["accent"], padx=16, pady=5).grid(row=0, column=2, sticky="e")
+        self._flat_btn(br, t_('ask_encoding.close_the_file'), dlg.destroy, padx=16, pady=5).grid(row=0, column=1, sticky="e",
+                                                                                padx=(0, 8))
+        self._enc_dlg = dlg
+        dlg.grab_set()
+        self.wait_window(dlg)
+        self._enc_dlg = None
+        return result["enc"]
+
+    def _read_doc_plain(self, path: str, what: str):
         """SubDoc or None (the reason has been shown)."""
         try:
             try:
                 doc = load_subtitle(path)
             except NeedsFrameRate as e:
-                fps = simpledialog.askfloat("Frame rate", f"{e}\n\nFrame rate of the video (e.g. 23.976, 25):",
+                fps = simpledialog.askfloat(t_('convert_tab.frame_rate'), t_('read_doc_plain.e_frame_rate_of_the_video', e=e),
                                             initialvalue=DEFAULT_FPS, minvalue=10, maxvalue=120, parent=self)
                 if not fps:
                     return None
                 doc = load_subtitle(path, fps=fps)
         except SubtitleError as e:
-            messagebox.showwarning("Cannot open", f"{Path(path).name}\n\n{e}")
+            messagebox.showwarning(t_('read_doc.cannot_open'), f"{Path(path).name}\n\n{e}")
             return None
         except ImportError:
-            messagebox.showwarning("Package missing", "Reading this format needs the pysubs2 package:\n"
-                                                      "python -m pip install pysubs2")
+            messagebox.showwarning(t_('sync_analyse.package_missing'), t_('read_doc_plain.reading_this_format_needs_the_pysubs2'))
             return None
         except Exception as e:
-            messagebox.showerror("Cannot open", f"Could not read {what}:\n{e}")
+            messagebox.showerror(t_('read_doc.cannot_open'), t_('read_doc_plain.could_not_read_what_e', what=what, e=e))
             return None
         if not doc.blocks:
-            messagebox.showwarning("No subtitles found",
-                                   f"No subtitle blocks were found in {what}:\n{Path(path).name}\n\n"
-                                   f"The file was read as {doc.encoding} ({doc.label}). An SRT block needs a "
-                                   "timing line such as\n00:01:02,345 --> 00:01:04,000")
-            self._log(f"No subtitle blocks found in {Path(path).name} (read as {doc.encoding})", "warn")
+            messagebox.showwarning(t_('read_doc_plain.no_subtitles_found'),
+                                   t_('read_doc_plain.no_subtitle_blocks_were_found_in', what=what, p0=Path(path).name, p1=doc.encoding, p2=doc.label))
+            self._log(t_('read_doc_plain.no_subtitle_blocks_found_in_p0', p0=Path(path).name, p1=doc.encoding), "warn")
             return None
         return doc
 
@@ -6664,10 +8618,8 @@ class App(tk.Tk):
         if not names_unsaved(terms, saved):
             return True
         ans = messagebox.askyesnocancel(
-            "Names list",
-            f"The names list has {len(terms)} name(s) for {Path(self.input_path).name} that are not saved.\n\n"
-            f"Save them to {sidecar.name} before loading the new file?\n\n"
-            "Yes: save them   ·   No: discard them   ·   Cancel: keep the current file",
+            t_('confirm_names_switch.names_list'),
+            t_('confirm_names_switch.the_names_list_has_p0_name', p0=len(terms), p1=Path(self.input_path).name, p2=sidecar.name),
             parent=self)
         if ans is None:
             return False
@@ -6679,14 +8631,13 @@ class App(tk.Tk):
         """display/origin (S5): a track taken from a video, read from `path` (the extracted copy) but named as
         if it sat next to the video (`display`); origin = {"video", "track", "label"}."""
         if self.is_translating:
-            messagebox.showwarning("Translation running", "Wait for the translation to finish (or cancel it) "
-                                                          "before loading another subtitle.")
+            messagebox.showwarning(t_('load_source_file.translation_running'), t_('load_source_file.wait_for_the_translation_to_finish'))
             return
         path = str(path).strip()
         if origin is None and Path(path).suffix.lower() in OPEN_VIDEO_EXTS:
             self._open_video(path, "source")
             return
-        doc = self._read_doc(path, "the file")
+        doc = self._read_doc(path, t_('load_source_file.the_file'), source=True)
         if not doc:
             return
         shown = display or path
@@ -6694,17 +8645,19 @@ class App(tk.Tk):
             if not self._confirm_names_switch():
                 return
             self._cols_user = False              # v0.9.1 (X7): automatic column widths again for a new file
-            self._gloss_text.delete("1.0", "end")
-            self._gloss_status.configure(text="")
-            self._update_names_count()
+            self._set_names("")
+            self._names_status.set("")
+            if self._names_win is not None:
+                self._names_win.title(t_('names_window.names_p0', p0=Path(shown).name))
             self.cost_ledger.clear()
         self.doc = doc
         self.source_blocks = doc.blocks
         self.translated_blocks, self._tr_lines, self._flags, self.qc_issues = [], {}, {}, []
         self._repair_log = []
+        self._repair_snapshot = None             # v0.10.1 (LY1): Undo of Fix all belongs to one file
         self.input_path = shown
         self._origin = origin
-        self._enc_short = doc.encoding.upper().replace("-SIG", "+BOM")
+        self._enc_short = encoding_display(doc.encoding, getattr(doc, "enc_chosen", False))
         self._detected_code = detect_language(doc.blocks)
         self.problems = check_subtitle(doc, self._ad_extra, is_srt=doc.is_srt, parse_problems=doc.problems)
         sug = suggest_batch_size(doc.blocks)
@@ -6719,33 +8672,34 @@ class App(tk.Tk):
         self._sync_reset()
         n_cues = sum(1 for b in doc.blocks for l in b["text_lines"] if is_cue(l))
         what = origin["label"] if origin else Path(path).name
-        self._log(f"Loaded: {what} — {doc.label}, {len(doc.blocks):,} blocks  [{self._enc_short}]  •  "
-                  f"{n_cues} cue lines", "accent")
-        lang = _LANG_LABEL.get(self._detected_code, "not detected (pick it in LANGUAGES)")
-        self._log(f"Detected: {lang}  •  auto batch={sug}", "info" if self._detected_code else "warn")
+        self._log(t_('load_source_file.loaded_what_p0_p1_blocks_p2', what=what, p0=doc.label, p1=len(doc.blocks), p2=self._enc_short, n_cues=n_cues), "accent")
+        lang = lang_ui(self._detected_code) if self._detected_code in _LANG_LABEL else \
+            t_('load_source_file.not_detected_pick_it_in_translate')
+        self._log(t_('load_source_file.detected_lang_auto_batch_sug', lang=lang, sug=sug), "info" if self._detected_code else "warn")
         if self.problems:
-            self._log(f"Source check: {len(self.problems)} problem(s) — see Repair › Review…", "warn")
+            self._log(t_('load_source_file.source_check_p0_problem_s_see', p0=len(self.problems)), "warn")
 
         sidecar = glossary_sidecar_path(shown)
         if sidecar.exists():
             try:
                 n = self._merge_glossary(parse_glossary(sidecar.read_text(encoding="utf-8")))
-                self._gloss_status.configure(text=f"Loaded {sidecar.name} ({n} new names)")
-                self._log(f"Names file: {sidecar.name} — {n} new names added", "info")
+                self._names_status.set(t_('load_source_file.loaded_p0_n_new_names', p0=sidecar.name, n=n))
+                self._log(t_('load_source_file.names_file_p0_n_new_names', p0=sidecar.name, n=n), "info")
             except Exception as e:
-                self._log(f"Could not read {sidecar.name}: {e}", "warn")
+                self._log(t_('load_source_file.could_not_read_p0_e', p0=sidecar.name, e=e), "warn")
         elif not self._glossary_terms():
             restored = parse_glossary(saved_names_for(self._saved_glossary, shown))
             if restored:
                 self._merge_glossary(restored)
-                self._gloss_status.configure(text=f"Restored {len(restored)} names from the last session")
-                self._log(f"Names: {len(restored)} restored from the last session for this file", "info")
+                self._names_status.set(t_('load_source_file.restored_p0_names_from_the_last', p0=len(restored)))
+                self._log(t_('load_source_file.names_p0_restored_from_the_last', p0=len(restored)), "info")
         self._filter.set("all")
         self._show_table()
         self._fill_table()
-        self.notebook.select(self.TAB_SUBS)
+        # v0.10.1 (LY1): opening a file keeps the service tab you are on (someone who syncs stays on Sync)
+        self._place_table()
         self._refresh_cost()
-        self.status_text.set("Check the estimate, then press Start (or Sample to try 20 blocks)")
+        self.status_text.set(t_('load_source_file.check_the_estimate_then_press_start'))
 
     def _update_file_label(self):
         if not self.input_path:
@@ -6766,54 +8720,61 @@ class App(tk.Tk):
         C = COLORS
         if not self.source_blocks:
             return
+        if self._tab_index() == self.TAB_CONVERT:     # v0.10.1 (CV1): the preview follows the loaded file
+            self.after_idle(self._cv_refresh)
         self.file_label.configure(fg=C["text_bright"])
         origin = getattr(self, "_origin", None)
-        self._file_tip.text = (f"{origin['label']}\nRead from the video (the video is never changed). Saved files go "
-                               f"next to it.\n\nClick to open another subtitle." if origin else
-                               f"{self.input_path}\n\nClick to open another subtitle.")
+        self._file_tip.text = (t_('file_info.p0_read_from_the_video_the', p0=origin['label']) if origin else
+                               t_('file_info.p0_click_to_open_another_subtitle', p0=self.input_path))
         self._update_file_label()
         for w in self._chips.winfo_children():
             w.destroy()
-        lang = _LANG_LABEL.get(self._detected_code)
-        chips = [(self.doc.label, ""), (self._enc_short, ""), (f"{len(self.source_blocks):,} blocks", ""),
-                 (lang.split(" — ")[0] if lang else "language ?", "" if lang else "warn")]
+        lang = lang_ui(self._detected_code) if self._detected_code in _LANG_LABEL else None
+        chips = [(self.doc.label, ""), (self._enc_short, ""), (t_('chips.n_blocks', n=len(self.source_blocks)), ""),
+                 (lang.split(" — ")[0] if lang else t_('chips.language_unknown'), "" if lang else "warn")]
         if origin:
-            chips.insert(0, (f"from {Path(origin['video']).suffix.lstrip('.').upper()} · track {origin['track']['n']}",
+            chips.insert(0, (t_('file_info.from_p0_track_p1', p0=Path(origin['video']).suffix.lstrip('.').upper(), p1=origin['track']['n']),
                              "ok"))
-        for text, kind in chips:
-            self._chip(self._chips, text, kind).pack(side="left", padx=(0, 6))
+        self._chip_widgets = [self._chip(self._chips, text, kind) for text, kind in chips]
+        self._chip_texts = [text for text, _ in chips]        # in the order shown
+        self._chips_width = None
+        self._flow_chips()
         self._hint.pack_forget()
-        self._sync_row.pack(fill="x", pady=(8, 0), after=self._chips)
-        self._repair_row.pack(fill="x", pady=(4, 0), after=self._sync_row)
-        self._ctx_row.pack(fill="x", pady=(4, 0), after=self._repair_row)
+        self._show_left_state(True)                       # v0.10.1 (LY1)
         self._update_sync_row()
         self._update_repair_row()
+        self._update_stats()
+        self._update_linked()
+        self._update_translation_row()
         self._update_output_line()
 
     def _update_repair_row(self):
         C = COLORS
         if self._repair_log:
-            self._repair_chip.configure(text="✓ repaired", fg=C["chip_ok_fg"], bg=C["chip_ok_bg"],
+            self._repair_chip.configure(text=t_('overview.repaired'), fg=C["chip_ok_fg"], bg=C["chip_ok_bg"],
                                         highlightbackground=C["chip_ok_bd"])
-            self._repair_note.configure(text=f"{len(self._repair_log)} change(s)")
-            self._repair_link.configure(text="Details…")
+            self._repair_note.configure(text=t_('repair_row.p0_change_s', p0=len(self._repair_log)))
+            self._repair_link.configure(text=t_('left.fix'))
         elif self.problems:
             kinds = {}
             for p in self.problems:
                 kinds[p["kind"]] = kinds.get(p["kind"], 0) + 1
             top = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in list(kinds.items())[:2])
-            self._repair_chip.configure(text=f"⚠ {len(self.problems)} found", fg=C["warning"], bg=C["chip_warn_bg"],
+            self._repair_chip.configure(text=t_('overview.p0_found', p0=len(self.problems)), fg=C["warning"], bg=C["chip_warn_bg"],
                                         highlightbackground=C["chip_warn_bd"])
-            self._repair_note.configure(text=top)
-            self._repair_link.configure(text="Review…")
+            self._repair_note.configure(text="")
+            self._repair_tip_text = top
+            self._repair_link.configure(text=t_('left.fix'))
         else:
-            self._repair_chip.configure(text="✓ no problems", fg=C["chip_ok_fg"], bg=C["chip_ok_bg"],
+            self._repair_chip.configure(text=t_('overview.no_problems'), fg=C["chip_ok_fg"], bg=C["chip_ok_bg"],
                                         highlightbackground=C["chip_ok_bd"])
             self._repair_note.configure(text="")
-            self._repair_link.configure(text="")
+            self._repair_link.configure(text=t_('left.fix'))
+        self._update_overview()
+        self._update_fix_tab()
 
     def _load_context_file(self, path: str):
-        doc = self._read_doc(path, "the context file")
+        doc = self._read_doc(path, t_('load_context_file.the_context_file'))
         if not doc:
             return
         for b in doc.blocks:
@@ -6823,14 +8784,14 @@ class App(tk.Tk):
         self._ctx_label.configure(text=middle_ellipsis(f"{Path(path).name}", 40) + f"  ({len(doc.blocks):,})",
                                   fg=COLORS["success"])
         self._ctx_link.configure(text="✕")
-        self._log(f"Context: {Path(path).name} — {doc.label}, {len(doc.blocks):,} blocks", "info")
+        self._log(t_('load_context_file.context_p0_p1_p2_blocks', p0=Path(path).name, p1=doc.label, p2=len(doc.blocks)), "info")
         self._refresh_cost()
 
     def _clear_context(self):
         self.context_blocks = []
         self.context_path = ""
-        self._ctx_label.configure(text="none", fg=COLORS["text_dim"])
-        self._ctx_link.configure(text="+ add")
+        self._ctx_label.configure(text=t_('left.none'), fg=COLORS["text_dim"])
+        self._ctx_link.configure(text=t_('left.add'))
         self._refresh_cost()
 
     # ── Repair (R1) ──────────────────────────────────────────────────
@@ -6839,11 +8800,10 @@ class App(tk.Tk):
         if not self.source_blocks or (not self.problems and not self._repair_log):
             return
         C = COLORS
-        dlg = self._dialog("Source check", 760, 480)
+        dlg = self._dialog(t_('repair.source_check'), 760, 480)
         dlg.minsize(self.px(560), self.px(360))
-        head = ("The subtitle file has these problems. Repair fixes them in the app only; the file on disk is not "
-                "changed unless you save a repaired copy." if self.problems and not self._repair_log else
-                "Repair done. What was changed:")
+        head = (t_('repair.the_subtitle_file_has_these_problems') if self.problems and not self._repair_log else
+                t_('repair.repair_done_what_was_changed'))
         tk.Label(dlg, text=head, font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(720)).pack(fill="x", padx=20, pady=(16, 8))
         frame = tk.Frame(dlg, bg=C["bg_card"])
@@ -6856,7 +8816,7 @@ class App(tk.Tk):
             txt.configure(state="disabled")
         else:
             tv = ttk.Treeview(frame, columns=("block", "kind", "detail"), show="headings", style="Subs.Treeview")
-            for c, w, t in (("block", 70, "Block"), ("kind", 230, "Problem"), ("detail", 420, "Detail")):
+            for c, w, t in (("block", 70, t_('repair.block')), ("kind", 230, t_('fix_tab.problem')), ("detail", 420, t_('fix_tab.detail'))):
                 tv.heading(c, text=t)
                 tv.column(c, width=self.px(w), stretch=c == "detail")
             sb = ttk.Scrollbar(frame, orient="vertical", command=tv.yview, style="D.Vertical.TScrollbar")
@@ -6869,30 +8829,35 @@ class App(tk.Tk):
         opts = tk.Frame(dlg, bg=C["bg_card"])
         opts.pack(fill="x", pady=(6, 0))
         if not self._repair_log:
-            self._check(opts, "Remove ad and credit lines (they are never translated)", self.remove_ads)
+            self._check(opts, t_('fix_tab.remove_ad_and_credit_lines_they'), self.remove_ads)
         br = tk.Frame(dlg, bg=C["bg_card"])
         br.pack(fill="x", padx=20, pady=12)
         if self._repair_log:
-            self._flat_btn(br, "Save repaired copy…", lambda: (dlg.destroy(), self._save_repaired_copy()),
+            self._flat_btn(br, t_('overview.save_repaired_copy'), lambda: (dlg.destroy(), self._save_repaired_copy()),
                            padx=14, pady=5).pack(side="left")
-            self._flat_btn(br, "Close", dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
+            self._flat_btn(br, t_('folder_report.close'), dlg.destroy, primary=True, padx=18, pady=5).pack(side="right")
         else:
-            self._flat_btn(br, "Repair", lambda: (dlg.destroy(), self._repair_now()), primary=True,
+            self._flat_btn(br, t_('repair.repair'), lambda: (dlg.destroy(), self._repair_now()), primary=True,
                            padx=18, pady=5).pack(side="right")
-            self._flat_btn(br, "Ignore", dlg.destroy, dim=True, padx=18, pady=5).pack(side="right", padx=(0, 6))
+            self._flat_btn(br, t_('repair.ignore'), dlg.destroy, dim=True, padx=18, pady=5).pack(side="right", padx=(0, 6))
 
     def _repair_now(self):
         doc = self.doc
+        if doc is None or self.is_translating:
+            return
+        import copy
+        self._repair_snapshot = (copy.deepcopy(self.source_blocks), list(self.problems), set(doc.removed_events),
+                                 len(doc.time_maps))
         fixed, log, removed = repair_blocks(self.source_blocks, self.problems, self.remove_ads.get(), doc.is_srt)
         if not doc.is_srt:
             doc.removed_events |= {self.source_blocks[i]["_ev"] for i in removed if "_ev" in self.source_blocks[i]}
         self.source_blocks = fixed
         doc.blocks = fixed
-        self._repair_log = log or ["nothing needed changing"]
+        self._repair_log = log or [t_('repair_now.nothing_needed_changing')]
         self.problems = []
         for line in log:
-            self._log(f"Repair: {line}", "info")
-        self._log(f"Repair done: {len(log)} change(s). The file on disk is unchanged.", "success")
+            self._log(t_('repair_now.repair_line', line=line), "info")
+        self._log(t_('repair_now.repair_done_p0_change_s_the', p0=len(log)), "success")
         self._update_file_info()
         self._fill_table()
         self._refresh_cost()
@@ -6900,7 +8865,7 @@ class App(tk.Tk):
     def _save_repaired_copy(self):
         doc = self.doc
         src = Path(self.input_path)
-        out = filedialog.asksaveasfilename(title="Save repaired subtitle", initialfile=src.name,
+        out = filedialog.asksaveasfilename(title=t_('save_repaired_copy.save_repaired_subtitle'), initialfile=src.name,
                                            initialdir=str(src.parent), defaultextension=src.suffix,
                                            filetypes=OPEN_FILETYPES)
         if not out:
@@ -6908,16 +8873,16 @@ class App(tk.Tk):
         try:
             if same_file(out, self.input_path):
                 bak = write_backup(src)
-                self._log(f"Backup written: {bak.name}", "info")
+                self._log(t_('save_track_as.backup_written_p0', p0=bak.name), "info")
             text = render_subtitle(doc, self.source_blocks, "same")
             enc, note = output_encoding_for(self.output_enc.get(), doc.encoding, text, doc.is_srt)
             write_subtitle_text(text, out, enc)
             if note:
                 self._log(note, "warn")
-            self._log(f"Repaired copy saved: {out}", "success")
-            self.status_text.set(f"Repaired copy saved: {Path(out).name}")
+            self._log(t_('save_repaired_copy.repaired_copy_saved_out', out=out), "success")
+            self.status_text.set(t_('save_repaired_copy.repaired_copy_saved_p0', p0=Path(out).name))
         except Exception as e:
-            messagebox.showerror("Save failed", f"Could not save:\n{out}\n\n{e}")
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e))
 
     # ── Translation ──────────────────────────────────────────────────
 
@@ -6927,9 +8892,9 @@ class App(tk.Tk):
         if self.same_folder.get():
             return str(Path(self.input_path).parent / default_name)
         output = filedialog.asksaveasfilename(
-            title="Save translated file as", defaultextension=ext, initialfile=default_name,
+            title=t_('resolve_output_path.save_translated_file_as'), defaultextension=ext, initialfile=default_name,
             initialdir=self._last_output_dir or str(Path(self.input_path).parent),
-            filetypes=[(f"{ext.lstrip('.').upper()} files", f"*{ext}"), ("All files", "*.*")])
+            filetypes=[(f"{ext.lstrip('.').upper()} files", f"*{ext}"), (t_('tables.all_files'), "*.*")])
         if not output:
             return None
         self._last_output_dir = str(Path(output).parent)
@@ -6939,12 +8904,12 @@ class App(tk.Tk):
         if self.is_translating:
             return
         if not self.source_blocks:
-            messagebox.showwarning("No File", "Please open a subtitle first.")
+            messagebox.showwarning(t_('start.no_file'), t_('start.please_open_a_subtitle_first'))
             return
         engine = self.engine.get()
         if engine == "claude":
             if not self._api_key.strip():
-                messagebox.showwarning("API Key", "No Claude API key set.\nOpen ⚙ Settings to add one.")
+                messagebox.showwarning(t_('auto_detect_names.api_key'), t_('start.no_claude_api_key_set_open'))
                 return
             if _try_import("anthropic") is None:
                 if ensure_dependencies(self):
@@ -6976,22 +8941,22 @@ class App(tk.Tk):
         self.start_btn.configure(state="disabled")
         self.sample_btn.configure(state="disabled")
         self._set_cancel_state(True)
-        self.status_text.set("Translating…")
+        self.status_text.set(t_('start.translating'))
+        self._job_start("translate", self.TAB_TRANSLATE, determinate=True)     # v0.10.1 (PG1)
 
         bsize = self._int(self.batch_size, 25, 5, 60)
         model_lbl = self.catalog.model(self.claude_model.get())["display_name"] if engine == "claude" else "MyMemory"
         glossary = self._glossary_terms()
         self._log("═" * 50, "info")
-        where = (f" (blocks {offset + 1}–{offset + len(blocks)}, from the {self.sample_from.get()})" if sample else "")
-        self._log(f"{'SAMPLE RUN' + where if sample else 'Starting'}: {_LANG_LABEL.get(self.source_lang.get())} → "
-                  f"{_LANG_LABEL.get(self.target_lang.get())}", "accent")
-        self._log(f"Engine  : {model_lbl}", "info")
-        self._log(f"Blocks  : {len(blocks):,}  │  Batch: {bsize}  │  Workers: {self._int(self.workers, 5, 1, 8)}  │  "
-                  f"Cues: {'translate' if self.translate_cues.get() else 'keep'}", "info")
-        self._log(f"Context : {Path(self.context_path).name if self.context_blocks and engine == 'claude' else 'none'}"
-                  f"  │  Names : {len(glossary)}", "info")
+        where = (t_('start.blocks_p0_p1_from_the_p2', p0=offset + 1, p1=offset + len(blocks), p2=t_('action_card.from_the_start') if self.sample_from.get() == "start"
+                     else t_('action_card.from_the_middle')) if sample else "")
+        self._log(t_('start.run_line', what=t_('start.sample_run') + where if sample else t_('start.starting'),
+                     src=lang_ui(self.source_lang.get()), tgt=lang_ui(self.target_lang.get())), "accent")
+        self._log(t_('start.engine_model_lbl', model_lbl=model_lbl), "info")
+        self._log(t_('start.blocks_p0_batch_bsize_workers_p1', p0=len(blocks), bsize=bsize, p1=self._int(self.workers, 5, 1, 8), p2='translate' if self.translate_cues.get() else 'keep'), "info")
+        self._log(t_('start.context_p0_names_p1', p0=Path(self.context_path).name if self.context_blocks and engine == 'claude' else 'none', p1=len(glossary)), "info")
         if not sample:
-            self._log(f"Output  : {self.output_path}", "info")
+            self._log(t_('start.output_p0', p0=self.output_path), "info")
         self._log("═" * 50, "info")
         notice_text = notice_text_for(self.target_lang.get(), model_lbl, self.notice_text.get())   # X2: "(MyMemory)"
         # Snapshot every setting on the main thread: Tk variables must not be read from the worker
@@ -7007,6 +8972,8 @@ class App(tk.Tk):
             "output_format": self.output_format.get(), "output_encoding": self.output_enc.get(),
             "notice": self.notice_on.get() and not sample, "notice_text": notice_text,
             "notice_secs": self._int(self.notice_secs, 4, 2, 10), "notice_custom": self.notice_text.get(),
+            "rtl": (self.rtl_method.get() if self.rtl_on.get() and self.target_lang.get() in RTL_LANGS
+                    else "off"),                                                   # v0.10.1 (RT1)
         }
         threading.Thread(target=self._worker, args=(blocks, sample, glossary, run), daemon=True).start()
 
@@ -7083,17 +9050,17 @@ class App(tk.Tk):
                     is_fatal = _is_fatal(e)
                     if attempt < 2 and not is_fatal:
                         wait = 2 ** (attempt + 1)
-                        self._log(f"Batch {idx + 1} attempt {attempt + 1} failed: {_err(e)}. Retry in {wait}s…", "warn")
+                        self._log(t_('do_batch.batch_p0_attempt_p1_failed_p2', p0=idx + 1, p1=attempt + 1, p2=_err(e), wait=wait), "warn")
                         time.sleep(wait)
                     else:
                         with lock:
-                            errors.append(f"Batch {idx + 1}: {_err(e)}")
+                            errors.append(t_('worker.batch_p0_p1', p0=idx + 1, p1=_err(e)))
                             err_objs.append(e)
                             if is_fatal and not fatal:
                                 fatal.append(e)
                                 abort.set()
-                        self._log(f"✗ Batch {idx + 1} failed: {_err(e)}"
-                                  + (" — stopping the run" if is_fatal else " — keeping originals"), "error")
+                        self._log(t_('do_batch.batch_p0_failed_p1', p0=idx + 1, p1=_err(e))
+                                  + (t_('do_batch.stopping_the_run') if is_fatal else t_('do_batch.keeping_originals')), "error")
                         return idx, keep_original(batch)
             return idx, keep_original(batch)
 
@@ -7104,8 +9071,10 @@ class App(tk.Tk):
 
             def ui():
                 self.progress_var.set(pct)
-                self.status_text.set(f"Translating…  batch {done_cnt[0]} of {n_batches}  ·  "
-                                     f"{n_done:,} of {total:,} blocks")
+                self._job_progress("translate", pct)          # v0.10.1 (PG1)
+                if hasattr(self, "_tr_row_label"):           # v0.10.1 (LY1): STATUS › Translation during a run
+                    self._tr_row_label.configure(text=t_('ui.translating_pct_0f', pct=pct), fg=COLORS["accent"])
+                self.status_text.set(t_('ui.translating_batch_p0_of_n_batches', p0=done_cnt[0], n_batches=n_batches, n_done=n_done, total=total))
                 self.pct_label.configure(text=f"{pct:.0f}%")
                 first_tr = not self._tr_lines
                 self._tr_lines.update(part)
@@ -7118,7 +9087,7 @@ class App(tk.Tk):
                         self.tree.item(str(i), values=vals)
                 cost = usage.cost(price) if engine == "claude" else None
                 if cost is not None:
-                    self._last_cost_lbl.configure(text=f"Cost so far {format_usd(cost)}")
+                    self._last_cost_lbl.configure(text=t_('ui.cost_so_far_p0', p0=format_usd(cost)))
             self._post(ui)
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers)
@@ -7136,7 +9105,7 @@ class App(tk.Tk):
                 if any(b.get("_untranslated") for b in bres):
                     continue                     # v0.9.1: a failed batch is not shown as done
                 progress(blocks_done, bidx, bres)
-                self._log(f"  ✓ Batch {bidx + 1:3d}/{n_batches}  ({len(bres)} blocks)", "info")
+                self._log(t_('worker.batch_p0_3d_n_batches_p1', p0=bidx + 1, n_batches=n_batches, p1=len(bres)), "info")
         finally:
             pool.shutdown(wait=not (self.cancel_flag or abort.is_set()), cancel_futures=True)
 
@@ -7150,22 +9119,22 @@ class App(tk.Tk):
             """v0.9.1 (X1): stop without writing a file or adding the notice."""
             result.update(failed=info["reason"], fail_kind=info["kind"], fail_short=info["short"],
                           fail_advice=info["advice"])
-            self._log(f"\n✗ Translation failed: {info['reason']} {info['advice']}", "error")
-            self._log("Nothing was saved" + (" (no file written, no AI notice added)." if not sample else "."),
+            self._log(t_('fail.translation_failed_p0_p1', p0=info['reason'], p1=info['advice']), "error")
+            self._log(t_('fail.nothing_was_saved') + (t_('fail.no_file_written_no_ai_notice') if not sample else "."),
                       "error")
             finish()
 
         def finish():
             result["cost"] = usage.cost(price) if engine == "claude" else None
             if engine == "claude":
-                self._log(f"Actual cost: {usage.summary(price)}", "accent")
+                self._log(t_('finish.actual_cost_p0', p0=usage.summary(price)), "accent")
                 line = estimate_vs_actual(run.get("estimate") or {}, usage, result["cost"])
                 if line:
                     self._log(line, "info")
             self._post(lambda: self._done(result))
 
         if self.cancel_flag:
-            self._log("Translation cancelled.", "warn")
+            self._log(t_('worker.translation_cancelled'), "warn")
             result["cancelled"] = True
             finish()
             return
@@ -7175,26 +9144,29 @@ class App(tk.Tk):
 
         out_blocks = [blk for br in results if br is not None for blk in br]
         if len(out_blocks) != total:
-            self._log(f"✗ Internal error: {len(out_blocks)} of {total} blocks assembled", "error")
+            self._log(t_('worker.internal_error_p0_of_total_blocks', p0=len(out_blocks), total=total), "error")
             finish()
             return
 
         # ── Quality control + repair pass ─────────────────────────────
         issues = qc_report(blocks, out_blocks, glossary, cues)
-        retry_idx = sorted({i for i, kind, _ in issues
-                            if kind in ("untranslated", "unchanged", "empty_line", "placeholder", "name", "number")})
+        retry_idx = sorted({i for i, kind, _ in issues                  # v0.10.1 (RF1): a refused block is not resent
+                            if kind in ("untranslated", "unchanged", "empty_line", "placeholder", "name", "number")
+                            and not out_blocks[i].get("_refused")})
         if retry_idx and engine == "claude" and client is not None:
-            self._log(f"\n─── QUALITY CONTROL ───  {len(retry_idx)} block(s) need a second pass", "accent")
-            self._post(lambda: self.status_text.set(f"Quality control: retranslating {len(retry_idx)} block(s)…"))
+            self._log(t_('worker.quality_control_p0_block_s_need', p0=len(retry_idx)), "accent")
+            self._post(lambda: self.status_text.set(t_('worker.quality_control_retranslating_p0_block_s', p0=len(retry_idx))))
             for k in range(0, len(retry_idx), 8):
                 chunk = retry_idx[k:k + 8]
                 sub = [{kk: v for kk, v in blocks[i].items()} for i in chunk]
                 try:
                     fixed = claude_translate_batch(client, sub, src, tgt, model, glossary, "", cues, usage)
                     for i, fb in zip(chunk, fixed):
+                        if fb.get("_refused"):                    # RF1: refused in the QC pass → keep the first try
+                            continue
                         out_blocks[i] = fb
                 except Exception as e:
-                    self._log(f"  QC retry failed for blocks {chunk[0] + 1}-{chunk[-1] + 1}: {_err(e)}", "warn")
+                    self._log(t_('worker.qc_retry_failed_for_blocks_p0', p0=chunk[0] + 1, p1=chunk[-1] + 1, p2=_err(e)), "warn")
             issues = qc_report(blocks, out_blocks, glossary, cues)
 
         # ── v0.9.1 (X1): count what really changed; nothing at all → failed, no file ──
@@ -7205,15 +9177,25 @@ class App(tk.Tk):
                     if out_blocks[i].get("_untranslated") and out_blocks[i]["text_lines"] == blocks[i]["text_lines"]]
         result["translated"] = len(changed)
         result["kept"] = [blocks[i]["id"] for i in kept_idx]
+        refused_idx = [i for i in translatable if out_blocks[i].get("_refused")]      # v0.10.1 (RF1)
+        result["refused"] = [refused_row(blocks[i]) for i in refused_idx]
+        if refused_idx:
+            self._log(t_('worker.p0_block_s_kept_in_the', p0=len(refused_idx))
+                      + ", ".join(blocks[i]["id"] for i in refused_idx[:30]), "warn")
         if translatable and not changed:
             fail(failure_info(err_objs[0], engine) if err_objs else nothing_translated_info(engine))
             return
         if kept_idx:
-            self._log(f"{len(kept_idx)} block(s) kept in the source language (their batch failed): "
+            self._log(t_('worker.p0_block_s_kept_in_the_2', p0=len(kept_idx))
                       + ", ".join(result["kept"][:30]) + (" …" if len(kept_idx) > 30 else ""), "warn")
 
         for b in out_blocks:
             b.pop("_untranslated", None)
+            b.pop("_refused", None)
+            b.pop("_rtl_lines", None)            # RT1: the source's marks never go into a translation
+        issues = [x for x in issues if x[0] not in set(refused_idx)] + [
+            (i, "refused", t_('worker.the_model_declined_to_translate_this')) for i in
+            refused_idx]                                                  # RF1: one clear kind in the Flagged list
         self.qc_issues = issues
         result["flagged"] = len({i for i, _, _ in issues})
         off = run["offset"]
@@ -7223,13 +9205,13 @@ class App(tk.Tk):
         tr = {off + k: list(b["text_lines"]) for k, b in enumerate(out_blocks)}
 
         if issues:
-            self._log(f"\nQC report: {len(issues)} issue(s) in {len({i for i, _, _ in issues})} block(s)", "warn")
+            self._log(t_('worker.qc_report_p0_issue_s_in', p0=len(issues), p1=len({i for i, _, _ in issues})), "warn")
             for i, kind, detail in issues[:40]:
                 self._log(f"  [{blocks[i]['id']}] {kind}: {detail}", "warn")
             if len(issues) > 40:
-                self._log(f"  … and {len(issues) - 40} more (Subtitles tab › Flagged)", "warn")
+                self._log(t_('worker.and_p0_more_subtitles_table_flagged', p0=len(issues) - 40), "warn")
         else:
-            self._log("\nQC report: no issues found", "success")
+            self._log(t_('worker.qc_report_no_issues_found'), "success")
 
         # ── AI notice (output only, full runs) ────────────────────────
         final_blocks, expected = out_blocks, [dict(b) for b in blocks]
@@ -7238,14 +9220,18 @@ class App(tk.Tk):
                                                   run["notice_custom"])
             if where_n:
                 expected, _ = add_ai_notice(expected, run["notice_text"], run["notice_secs"], run["notice_custom"])
-                self._log(f"AI notice added at the {where_n}: “{run['notice_text']}”", "info")
+                self._log(t_('worker.ai_notice_added_at_the_start' if where_n == "start" else
+                             'worker.ai_notice_added_at_the_end', p0=run['notice_text']), "info")
         self.translated_blocks = final_blocks
         self._post(lambda: self._apply_results(tr, flags))
 
         # ── Save + verify ─────────────────────────────────────────────
         if not sample:
             try:
-                text = render_subtitle(doc, final_blocks, run["output_format"])
+                rtl = run.get("rtl", "off")              # v0.10.1 (RT1): marks in the written text only
+                if rtl != "off":
+                    self._log(t_('worker.right_to_left_p0_marks_added', p0=dict(RTL_METHODS).get(rtl, rtl)), "info")
+                text = render_subtitle(doc, apply_rtl(final_blocks, rtl), run["output_format"])
                 out_is_srt = output_path.lower().endswith(".srt")
                 enc, note = output_encoding_for(run["output_encoding"], doc.encoding if doc else "", text, out_is_srt)
                 if not out_is_srt and enc == "utf-8-sig" and run["output_encoding"] == "utf-8-sig":
@@ -7253,10 +9239,10 @@ class App(tk.Tk):
                 write_subtitle_text(text, output_path, enc)
                 if note:
                     self._log(note, "warn")
-                self._log(f"\nFile saved: {output_path}  [{enc}]", "success")
+                self._log(t_('worker.file_saved_output_path_enc', output_path=output_path, enc=enc), "success")
                 result["saved_path"] = output_path
             except Exception as e:
-                self._log(f"✗ Failed to write: {e}", "error")
+                self._log(t_('worker.failed_to_write_e', e=e), "error")
                 result["save_error"] = str(e) or e.__class__.__name__
                 finish()
                 return
@@ -7267,30 +9253,28 @@ class App(tk.Tk):
                 tol = 50 if doc and doc.fmt == "microdvd" else 10       # MicroDVD is frame-exact only
                 got_t = [timestamp_ms(b["timestamp"]) for b in ob]
                 checks = [
-                    ("Block count", len(ob) == len(expected)),
-                    ("All timings", len(ob) == len(expected) and all(
+                    (t_('worker.block_count'), len(ob) == len(expected)),
+                    (t_('worker.all_timings'), len(ob) == len(expected) and all(
                         abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(exp_t, got_t))),
-                    ("All line counts", len(ob) == len(expected) and all(
+                    (t_('worker.all_line_counts'), len(ob) == len(expected) and all(
                         len(ob[j]["text_lines"]) == len(expected[j]["text_lines"]) for j in range(len(ob)))),
                 ]
                 if written.is_srt and doc and doc.is_srt:
-                    checks.insert(1, ("All block numbers", [b["id"] for b in ob] == [b["id"] for b in expected]))
+                    checks.insert(1, (t_('worker.all_block_numbers'), [b["id"] for b in ob] == [b["id"] for b in expected]))
                 ok_all = all(ok for _, ok in checks)
                 result["verified"] = ok_all
-                self._log("\n─── VERIFICATION ───", "accent")
+                self._log(t_('worker.verification'), "accent")
                 for nm, ok in checks:
                     self._log(f"  {'✓' if ok else '✗'} {nm}", "success" if ok else "error")
                 good = ok_all and not issues and not kept_idx
-                self._log(f"\n{'✅ SUCCESS' if good else '⚠ Completed with warnings'} — {len(changed):,} of "
-                          f"{total:,} blocks translated · structure "
-                          f"{'verified' if ok_all else 'check FAILED'}", "success" if good else "warn")
+                self._log(t_('worker.p0_p1_of_total_blocks_translated', p0=t_('worker.success') if good else t_('worker.completed_with_warnings'), p1=len(changed), total=total, p2=t_('worker.verified') if ok_all else t_('worker.check_failed')), "success" if good else "warn")
             except Exception as e:
-                self._log(f"Verification error: {e}", "error")
+                self._log(t_('worker.verification_error_e', e=e), "error")
         else:
-            self._log(f"\nSample finished — {total} blocks (nothing saved)", "success")
+            self._log(t_('worker.sample_finished_total_blocks_nothing_saved', total=total), "success")
 
         if errors:
-            self._log(f"\n{len(errors)} batch error(s):", "warn")
+            self._log(t_('worker.p0_batch_error_s', p0=len(errors)), "warn")
             for err in errors[:10]:
                 self._log(f"  • {err}", "warn")
 
@@ -7305,6 +9289,9 @@ class App(tk.Tk):
     def _done(self, result: dict = None):
         result = result or {}
         self.is_translating = False
+        # v0.10.1 (PG1): green when done or stopped by the user, red when the run failed or could not save
+        self._job_end("translate", ok=not (result.get("failed") or result.get("save_error")))
+        self.after_idle(self._update_translation_row)       # "translating… n %" ends with the run (also on Stop)
         self.start_btn.configure(state="normal")
         self.sample_btn.configure(state="normal")
         self._set_cancel_state(False)
@@ -7320,16 +9307,16 @@ class App(tk.Tk):
                                                            result["cost"]))
                 save_config({"cost_history": self._cost_history})
         if result.get("engine") == "claude" and result.get("cost") is not None:
-            self._last_cost_lbl.configure(text=f"Last run {format_usd(result['cost'])}")
+            self._last_cost_lbl.configure(text=t_('done.last_run_p0', p0=format_usd(result['cost'])))
         elif result.get("engine") == "free":
-            self._last_cost_lbl.configure(text="Last run free")
+            self._last_cost_lbl.configure(text=t_('done.last_run_free'))
         dialog, status = finish_summary(result)
         self.status_text.set(status)
         if result.get("saved_path"):
             self._last_saved = result["saved_path"]
             self._show_open_link(True)
         if (result.get("ok") or result.get("save_error")) and self._tr_lines:
-            self.notebook.select(self.TAB_SUBS)
+            self._select_table_tab()
             if result.get("sample"):
                 first = str(result.get("offset", 0))
                 if self.tree.exists(first):
@@ -7347,21 +9334,20 @@ class App(tk.Tk):
     def _cost_rows(self, result: dict) -> list:
         """[(label, text, colour)] for the cost part of the finish messages."""
         if result.get("engine") != "claude":
-            return [("Cost", "free (MyMemory)", COLORS["text"])]
+            return [(t_('cost_rows.cost'), t_('cost_rows.free_mymemory'), COLORS["text"])]
         u = result["usage"]
-        rows = [("Cost of this run",
-                 f"{format_usd(result.get('cost'))}   ·   {result.get('model_name', '')}   ·   {u.input:,} in · "
-                 f"{u.output:,} out · {u.cache_read:,} cached", COLORS["yellow"])]
+        rows = [(t_('cost_rows.cost_of_this_run'),
+                 t_('cost_rows.p0_p1_p2_in_p3_out', p0=format_usd(result.get('cost')), p1=result.get('model_name', ''), p2=u.input, p3=u.output, p4=u.cache_read), COLORS["yellow"])]
         est = result.get("estimate") or {}
         if est.get("total_cost") is not None:
-            rows.append(("Estimate was", f"~{format_usd(est['total_cost'])}  "
-                                         f"({'exact input count' if est.get('method') == 'exact' else 'approx.'})",
+            rows.append((t_('cost_rows.estimate_was'), f"~{format_usd(est['total_cost'])}  "
+                                         f"({t_('cost_rows.exact_input_count') if est.get('method') == 'exact' else t_('cost_rows.approx')})",
                          COLORS["text_dim"]))
         if same_file(result.get("file", ""), self.input_path) and len(self.cost_ledger.entries) > 1:
-            rows.append(("Total for this subtitle",
+            rows.append((t_('cost_rows.total_for_this_subtitle'),
                          f"{format_usd(self.cost_ledger.total())}   ({self.cost_ledger.breakdown()})", COLORS["yellow"]))
         src_text, trusted = price_source_text(self.catalog, result["price"])
-        rows.append(("Prices", src_text, COLORS["text_dim"] if trusted else COLORS["warning"]))
+        rows.append((t_('cost_rows.prices'), src_text, COLORS["text_dim"] if trusted else COLORS["warning"]))
         return rows
 
     def _message_dialog(self, title, headline, rows, buttons, w=620):
@@ -7369,7 +9355,7 @@ class App(tk.Tk):
         dlg.resizable(False, False)
         head = tk.Frame(dlg, bg=COLORS["bg_card"])
         head.pack(fill="x", padx=20, pady=(16, 8))
-        if 20 in self._icons and title == "Translation finished":
+        if 20 in self._icons and title == t_('finished.translation_finished'):
             tk.Label(head, image=self._icons[20], bg=COLORS["bg_card"]).pack(side="left", padx=(0, 10))
         tk.Label(head, text=headline, font=FONTS["heading"], fg=COLORS["text_bright"], bg=COLORS["bg_card"],
                  anchor="w").pack(side="left")
@@ -7405,57 +9391,62 @@ class App(tk.Tk):
         verified = result.get("verified")
         kept = result.get("kept") or []
         total = result.get("total", 0)
-        rows = [("Saved", Path(path).name, COLORS["text_bright"]),
-                ("Folder", str(Path(path).parent), COLORS["text_dim"]),
-                ("Blocks", f"{result.get('translated', total):,} of {total:,} translated · "
-                           + (f"{n_flag} flagged" if n_flag else "none flagged") + " · "
-                           + ("structure verified ✓" if verified else "structure check FAILED ✗ (see Log)"
-                              if verified is False else "structure not checked"),
+        rows = [(t_('finished.saved'), Path(path).name, COLORS["text_bright"]),
+                (t_('finished.folder'), str(Path(path).parent), COLORS["text_dim"]),
+                (t_('finished.blocks'), t_('finished.p0_of_total_translated', p0=result.get('translated', total), total=total)
+                           + (t_('finished.n_flag_flagged', n_flag=n_flag) if n_flag else t_('finished.none_flagged')) + " · "
+                           + (t_('finished.structure_verified') if verified else t_('finished.structure_check_failed_see_log')
+                              if verified is False else t_('finished.structure_not_checked')),
                  COLORS["success"] if verified and not n_flag and not kept else COLORS["warning"])]
         if kept:                                                   # v0.9.1 (X1): partial failure
             ids = ", ".join(kept[:12]) + (" …" if len(kept) > 12 else "")
-            rows.append(("Not translated", f"{len(kept)} block(s) kept in the source language because their "
-                                           f"batch failed: {ids} (marked ⚑). See the Log.", COLORS["warning"]))
+            rows.append((t_('finished.not_translated'), t_('finished.p0_block_s_kept_in_the', p0=len(kept), ids=ids), COLORS["warning"]))
+        refused = result.get("refused") or []
+        if refused:                                                # v0.10.1 (RF1): apart from failed batches
+            src = (lang_ui(self.source_lang.get()) if self.source_lang.get() in _LANG_LABEL
+                   else t_('finished.the_original')).split(" — ")[0]
+            listing = "\n".join(f"#{r['id']}   {r['time']}   “{r['text']}”" for r in refused[:6])
+            more = t_('finished.and_p0_more_flagged', p0=len(refused) - 6) if len(refused) > 6 else ""
+            rows.append((t_('finished.kept_in_src', src=src), t_('finished.p0_line_s_the_model_declined', p0=len(refused), listing=listing, more=more), COLORS["warning"]))
         rows += self._cost_rows(result)
-        buttons = [("Open folder", lambda: self._open_folder(path), False)]
+        buttons = [(t_('statusbar.open_folder'), lambda: self._open_folder(path), False)]
         if n_flag:
-            buttons.append(("Show flagged blocks", self._show_first_flagged, False))
-        buttons.append(("OK", lambda: None, True))
-        title = "Translation finished with problems" if kept else "Translation finished"
+            buttons.append((t_('finished.show_flagged_blocks'), self._show_first_flagged, False))
+        buttons.append((t_('finished.ok'), lambda: None, True))
+        title = t_('finished.translation_finished_with_problems') if kept else t_('finished.translation_finished')
         self._message_dialog(title, title, rows, buttons)
 
     def _show_failed(self, result: dict):
         """v0.9.1 (X1): the run stopped; no file was written. Always shown (not tied to the finish-message option)."""
-        rows = [("What happened", result.get("failed", ""), COLORS["error"]),
-                ("What to do", result.get("fail_advice", ""), COLORS["text"]),
-                ("Saved", "nothing — no file was written" if not result.get("sample") else "nothing (sample run)",
+        rows = [(t_('failed.what_happened'), result.get("failed", ""), COLORS["error"]),
+                (t_('failed.what_to_do'), result.get("fail_advice", ""), COLORS["text"]),
+                (t_('finished.saved'), t_('failed.nothing_no_file_was_written') if not result.get("sample") else t_('failed.nothing_sample_run'),
                  COLORS["text_dim"])]
         rows += self._cost_rows(result)
         buttons = []
         if result.get("fail_kind") == "key":
-            buttons.append(("Open Settings", self._show_settings, False))
-        buttons += [("Show log", lambda: self.notebook.select(self.TAB_LOG), False), ("OK", lambda: None, True)]
-        self._message_dialog("Translation failed", "✗  Translation failed", rows, buttons)
+            buttons.append((t_('failed.open_settings'), self._show_settings, False))
+        buttons += [(t_('failed.show_log'), lambda: self.notebook.select(self.TAB_LOG), False), (t_('finished.ok'), lambda: None, True)]
+        self._message_dialog(t_('failed.translation_failed'), t_('failed.translation_failed_2'), rows, buttons)
 
     def _show_save_failed(self, result: dict):
-        rows = [("Could not save", self.output_path, COLORS["text_bright"]),
-                ("Reason", result.get("save_error", ""), COLORS["error"])]
+        rows = [(t_('save_failed.could_not_save'), self.output_path, COLORS["text_bright"]),
+                (t_('save_failed.reason'), result.get("save_error", ""), COLORS["error"])]
         rows += self._cost_rows(result)
-        rows.append(("Your translation", "is still in the app (Subtitles tab). Use Save as… to save it "
-                                         "somewhere else.", COLORS["text"]))
-        self._message_dialog("Translation not saved", "⚠  The translation could not be saved", rows,
-                             [("Save as…", self._save_translation_as, True), ("Close", lambda: None, False)])
+        rows.append((t_('save_failed.your_translation'), t_('save_failed.is_still_in_the_app_the'), COLORS["text"]))
+        self._message_dialog(t_('save_failed.translation_not_saved'), t_('save_failed.the_translation_could_not_be_saved'), rows,
+                             [(t_('save_failed.save_as'), self._save_translation_as, True), (t_('save_failed.close'), lambda: None, False)])
 
     def _save_translation_as(self):
         if not self.translated_blocks:
             return
         default_name = (Path(self.output_path).name if self.output_path else self._output_name())
         ext = Path(default_name).suffix or ".srt"
-        out = filedialog.asksaveasfilename(title="Save translated file as", defaultextension=ext,
+        out = filedialog.asksaveasfilename(title=t_('resolve_output_path.save_translated_file_as'), defaultextension=ext,
                                            initialfile=default_name,
                                            initialdir=str(Path(self.input_path).parent) if self.input_path else "",
                                            filetypes=[(f"{ext.lstrip('.').upper()} files", f"*{ext}"),
-                                                      ("All files", "*.*")])
+                                                      (t_('tables.all_files'), "*.*")])
         if not out:
             return
         try:
@@ -7465,14 +9456,14 @@ class App(tk.Tk):
                                          fmt == "srt")
             write_subtitle_text(text, out, enc)
         except Exception as e:
-            messagebox.showerror("Save failed", f"Could not save:\n{out}\n\n{e}")
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e))
             return
         self.output_path = out
         self._last_saved = out
         self._last_output_dir = str(Path(out).parent)
         self._show_open_link(True)
-        self._log(f"File saved: {out}", "success")
-        self.status_text.set(f"Saved {Path(out).name}")
+        self._log(t_('save_translation_as.file_saved_out', out=out), "success")
+        self.status_text.set(t_('save_translation_as.saved_p0', p0=Path(out).name))
 
     def _open_folder(self, path: str):
         if not path:
@@ -7481,12 +9472,12 @@ class App(tk.Tk):
             if os.name == "nt":
                 subprocess.Popen(["explorer", "/select,", str(Path(path))])
             else:
-                webbrowser.open(Path(path).parent.as_uri())
+                open_in_file_manager(Path(path).parent)
         except Exception as e:
-            self._log(f"Could not open the folder: {e}", "warn")
+            self._log(t_('open_path_folder.could_not_open_the_folder_e', e=e), "warn")
 
     def _show_first_flagged(self):
-        self.notebook.select(self.TAB_SUBS)
+        self._select_table_tab()
         self._filter.set("flagged")
         kids = self.tree.get_children()
         if kids:
@@ -7495,16 +9486,32 @@ class App(tk.Tk):
 
     def _cancel(self):
         self.cancel_flag = True
-        self.status_text.set("Cancelling…")
+        self.status_text.set(t_('cancel.cancelling'))
 
     # ── Logging ──────────────────────────────────────────────────────
 
-    def _log(self, message, tag="info"):
+    def _log(self, message, tag="info", src=None):
+        stamp = time.strftime('%H:%M:%S')
+        message = scrub_secrets(str(message))    # v0.10.1 (LG1): never an API key in the Log
+
         def _ins():
-            self.log_text.configure(state="normal")
-            self.log_text.insert("end", f"[{time.strftime('%H:%M:%S')}] {message}\n", tag)
-            self.log_text.see("end")
-            self.log_text.configure(state="disabled")
+            rec = {"time": stamp, "src": src or log_source(message, getattr(self, "_jobs", {})), "tag": tag,
+                   "msg": message, "run": self._log_run}
+            self._log_records.append(rec)
+            t = self.log_text
+            t.configure(state="normal")
+            if len(self._log_records) > LOG_CAP:                         # the oldest lines go
+                drop = len(self._log_records) - LOG_CAP
+                del self._log_records[:drop]
+                self._render_log()
+                t.configure(state="normal")
+            elif log_line_passes(rec, self._log_mode, self._log_run):
+                self._log_insert(rec)
+            t.see("end")
+            t.configure(state="disabled")
+            if tag in ("warn", "error"):
+                self._update_log_pills()
+            self._log_note(tag)                  # v0.10.1 (PG1): the Log tab's dot
         self._post(_ins)
 
 
@@ -7552,8 +9559,7 @@ def main():
     root_probe.destroy()
     app = App()
     if missing:
-        app._log(f"Missing packages: {', '.join(missing)} — install with: "
-                 f"python -m pip install {' '.join(missing)}", "warn")
+        app._log(t_('main.missing_packages_p0_install_with_python', p0=', '.join(missing), p1=' '.join(missing)), "warn")
     app.mainloop()
 
 

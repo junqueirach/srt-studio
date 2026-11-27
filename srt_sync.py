@@ -14,6 +14,8 @@ so a shift, a frame-rate change, a two-point fix and a piecewise fix (cuts, S2/S
 import re
 from datetime import datetime
 
+from srt_i18n import t as t_          # v0.10.1 · UI1: status texts, hints and the report in the interface language
+
 _TS_RE = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
 _CLOCK_RE = re.compile(r"^\s*([+-])?\s*(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?\s*$")
 _SECONDS_RE = re.compile(r"^\s*([+-])?\s*(\d+(?:[.,]\d*)?|[.,]\d+)\s*(?:s|sec|seconds?)?\s*$", re.I)
@@ -100,10 +102,10 @@ class TimeMap:
     def __init__(self, segments, kind="", label=""):
         segs = sorted((int(a), float(r), float(o)) for a, r, o in segments)
         if not segs:
-            raise ValueError("a time map needs at least one segment")
+            raise ValueError(t_('sync_init.a_time_map_needs_at_least'))
         for _, r, _ in segs:
             if not (RATIO_MIN <= r <= RATIO_MAX):
-                raise ValueError(f"speed ratio {r:.4f} is out of range ({RATIO_MIN}–{RATIO_MAX})")
+                raise ValueError(t_('sync_init.speed_ratio_r_4f_is_out', r=r, RATIO_MIN=RATIO_MIN, RATIO_MAX=RATIO_MAX))
         self.segments, self.kind, self.label = segs, kind, label
         self._starts = [a for a, _, _ in segs]
 
@@ -144,7 +146,7 @@ def map_scale(ratio, anchor_ms=0) -> TimeMap:
     """new = anchor + (old − anchor) × ratio. ratio > 1 makes the subtitle slower (longer)."""
     ratio = float(ratio)
     return TimeMap([(0, ratio, anchor_ms * (1 - ratio))], kind="scale",
-                   label=f"Frame rate {describe_ratio(ratio)}")
+                   label=t_('sync_map_scale.frame_rate_p0', p0=describe_ratio(ratio)))
 
 
 def fps_ratio(fps_from, fps_to) -> float:
@@ -156,13 +158,12 @@ def map_two_point(a, b) -> TimeMap:
     """a, b = (old_ms, new_ms): the straight line through both points (fixes offset and speed together)."""
     (sa, da), (sb, db) = a, b
     if sb == sa:
-        raise ValueError("the two points need different times")
+        raise ValueError(t_('sync_map_two_point.the_two_points_need_different_times'))
     ratio = (db - da) / (sb - sa)
     if not (RATIO_MIN <= ratio <= RATIO_MAX):
-        raise ValueError(f"these two points give a speed ratio of {ratio:.4f}, which cannot be right: "
-                         "check the times (the second block must come after the first)")
+        raise ValueError(t_('sync_map_two_point.these_two_points_give_a_speed', ratio=ratio))
     return TimeMap([(0, ratio, da - ratio * sa)], kind="two_point",
-                   label=f"Two points (offset {fmt_offset(da - sa)}, speed {ratio:.5f})")
+                   label=t_('sync_map_two_point.two_points_offset_p0_speed_ratio', p0=fmt_offset(da - sa), ratio=ratio))
 
 
 def map_piecewise(segments, kind="piecewise", label="") -> TimeMap:
@@ -174,7 +175,7 @@ def map_piecewise(segments, kind="piecewise", label="") -> TimeMap:
 def describe_ratio(ratio, tol=0.0006) -> str:
     """1.04271 → '25 → 23.976 fps'; 1.0 → 'same speed'; else 'speed ×1.01234'."""
     if abs(ratio - 1) < 1e-6:
-        return "same speed"
+        return t_('sync_describe_ratio.same_speed')
     for f, t in FPS_PRESETS:
         if abs(fps_ratio(f, t) - ratio) < tol:
             return f"{_fps(f)} → {_fps(t)} fps"
@@ -275,31 +276,27 @@ def hints(blocks, video_ms=None, video_fps=None, name: str = "") -> list:
     out = []
     if first_s >= LATE_START_MS:
         out.append({"kind": "late_start",
-                    "text": f"The first line starts unusually late, at {fmt_ms(first_s)[:8]}. If it should come "
-                            "earlier, type its correct time in Two points (block A).",
+                    "text": t_('sync_hints.the_first_line_starts_unusually_late', p0=fmt_ms(first_s)[:8]),
                     "fill": {"method": "two_point", "a": first_i, "b": last_i}})
     zero = sum(1 for i in idx if times[i][0] == 0)
     if zero >= 2 or (idx and first_s < 200 and len(idx) > 20):
         out.append({"kind": "early_start",
-                    "text": f"The first line starts unusually early ({fmt_ms(first_s)}"
-                            + (f", {zero} lines at 0:00" if zero >= 2 else "") + "). The subtitle may have been "
-                            "shifted too far back.",
+                    "text": t_('sync_hints.the_first_line_starts_unusually_early', p0=fmt_ms(first_s))
+                            + (t_('sync_hints.zero_lines_at_0_00', zero=zero) if zero >= 2 else "") + t_('sync_hints.the_subtitle_may_have_been_shifted'),
                     "fill": {"method": "two_point", "a": first_i, "b": last_i}})
     if video_ms and last_e > video_ms + VIDEO_TOLERANCE_MS:
         # The subtitle must shrink at least to video/last to fit; the end credits make the video longer than the
         # last line, so the length alone cannot give the exact ratio: take the smallest frame-rate change that fits.
         best, alt = _preset_that_fits(video_ms / float(last_e), video_fps)
-        where = (f"The last line ends at {fmt_ms(last_e)[:8]}, after the end of the video "
-                 f"({fmt_ms(video_ms)[:8]})")
+        where = (t_('sync_hints.the_last_line_ends_at_p0', p0=fmt_ms(last_e)[:8], p1=fmt_ms(video_ms)[:8]))
         if best:
             f, t = best
-            also = f" ({_fps(alt[0])} fps is nearly the same)" if alt else ""
+            also = t_('sync_hints.p0_fps_is_nearly_the_same', p0=_fps(alt[0])) if alt else ""
             out.append({"kind": "frame_rate",
-                        "text": f"{where}. The subtitle was probably made for {_fps(f)} fps{also} and the video "
-                                f"is {_fps(t)} fps.",
+                        "text": t_('sync_hints.where_the_subtitle_was_probably_made', where=where, p0=_fps(f), also=also, p1=_fps(t)),
                         "fill": {"method": "scale", "from": f, "to": t}})
         else:
-            out.append({"kind": "too_long", "text": f"{where}: the offset or the speed is wrong.",
+            out.append({"kind": "too_long", "text": t_('sync_hints.where_the_offset_or_the_speed', where=where),
                         "fill": {"method": "two_point", "a": first_i, "b": last_i}})
     m = _NAME_FPS_RE.search(name or "")
     if m and video_fps:
@@ -307,7 +304,7 @@ def hints(blocks, video_ms=None, video_fps=None, name: str = "") -> list:
         named = 23.976 if abs(named - 23.98) < 0.01 else named
         if abs(named - video_fps) > 0.05:
             out.append({"kind": "name_fps",
-                        "text": f"The file name says {_fps(named)} fps; the video is {_fps(video_fps)} fps.",
+                        "text": t_('sync_hints.the_file_name_says_p0_fps', p0=_fps(named), p1=_fps(video_fps)),
                         "fill": {"method": "scale", "from": named, "to": video_fps}})
     return out
 
@@ -381,7 +378,7 @@ def build_report(info: dict) -> str:
     app_version, already_in_sync (bool), notes (list)."""
     L = []
     add = L.append
-    add("SRT Studio — sync report")
+    add(t_('sync_report.srt_studio_sync_report'))
     add("=" * 40)
     add(f"File:        {info.get('file', '')}")
     meta = [x for x in (info.get("format"), info.get("encoding"), info.get("language")) if x]
@@ -394,7 +391,7 @@ def build_report(info: dict) -> str:
         add(f"Reference:   {info['reference']}")
     add("")
     if info.get("already_in_sync"):
-        add("Result:      already in sync — nothing was changed or written.")
+        add(t_('sync_report.result_already_in_sync_nothing_was'))
     else:
         add("Result:")
         for line in info.get("result") or []:
@@ -407,12 +404,12 @@ def build_report(info: dict) -> str:
             add(f"  Confidence: {info['confidence']:.2f}")
         if info.get("overlap"):
             before, after = info["overlap"]
-            add(f"  Overlap with the reference: {before:.2f} → {after:.2f}")
+            add(t_('sync_report.overlap_with_the_reference_before_2f', before=before, after=after))
     add("")
-    add("What changed:")
-    add(f"  Blocks moved: {info.get('moved', 0):,}")
-    for key, label in (("clamped", "Times clamped at 0"), ("dropped", "Dropped (ended before 0:00)"),
-                       ("unmatched", "No counterpart in the reference")):
+    add(t_('sync_report.what_changed'))
+    add(t_('sync_report.blocks_moved_p0', p0=info.get('moved', 0)))
+    for key, label in (("clamped", t_('sync_report.times_clamped_at_0')), ("dropped", t_('sync_report.dropped_ended_before_0_00')),
+                       ("unmatched", t_('sync_report.no_counterpart_in_the_reference'))):
         items = info.get(key) or []
         add(f"  {label}: {len(items)}")
         for t, words in items[:20]:
@@ -420,7 +417,7 @@ def build_report(info: dict) -> str:
         if len(items) > 20:
             add(f"    … and {len(items) - 20} more")
     if info.get("ads_removed"):
-        add(f"  Ad lines removed (repair): {info['ads_removed']}")
+        add(t_('sync_report.ad_lines_removed_repair_p0', p0=info['ads_removed']))
     for note in info.get("notes") or []:
         add(f"  {note}")
     if info.get("sample"):
@@ -429,12 +426,12 @@ def build_report(info: dict) -> str:
         for bid, old, new, text in info["sample"]:
             add(f"  #{bid:<5} {old} → {new}   {text[:60]}")
     add("")
-    add(f"Output:      {info.get('output') or 'not saved (applied in the app only)'}")
+    add(f"Output:      {info.get('output') or t_('sync_report.not_saved_applied_in_the_app')}")
     if info.get("backup"):
         add(f"Backup:      {info['backup']}")
     add(f"Date:        {info.get('date') or datetime.now().strftime('%Y-%m-%d %H:%M')}")
     if info.get("app_version"):
-        add(f"App:         SRT Studio {info['app_version']}")
+        add(t_('sync_report.app_srt_studio_p0', p0=info['app_version']))
     return "\n".join(L) + "\n"
 
 
@@ -577,44 +574,41 @@ class MatchResult:
 
     @property
     def status_label(self) -> str:
-        return STATUS_LABELS[self.status]
+        return t_(f"sync_status.{self.status}")        # UI1: the English texts are STATUS_LABELS
 
     def status_text(self, ref_name: str = "") -> str:
         """One sentence: '⚠ Constant offset: subtitles appear 1.0 s early', …"""
-        vs = f" compared with {ref_name}" if ref_name else ""
+        vs = t_('sync_status_text.compared_with_ref_name', ref_name=ref_name) if ref_name else ""
         s = self.status
         if s == "in_sync":
             return f"✅ In sync{vs}"
         if s == "cannot_tell":
-            return f"? Cannot tell{vs}: the two have too little in common (confidence {self.confidence:.2f})"
+            return t_('sync_status_text.cannot_tell_vs_the_two_have', vs=vs, p0=self.confidence)
         if s == "cut":
             offs = [g["offset_ms"] for g in self.segments]
-            return (f"⛔ Different cut{vs}: {len(self.segments)} parts with different offsets "
-                    f"({fmt_offset(min(offs))} to {fmt_offset(max(offs))})")
+            return (t_('sync_status_text.different_cut_vs_p0_parts_with', vs=vs, p0=len(self.segments), p1=fmt_offset(min(offs)), p2=fmt_offset(max(offs))))
         if s == "uneven":
             if len(self.segments) > 1:
                 offs = [g["offset_ms"] for g in self.segments]
-                return (f"⚠ Uneven timing{vs}: {len(self.segments)} sections, offsets "
-                        f"{fmt_offset(min(offs))} to {fmt_offset(max(offs))}")
+                return (t_('sync_status_text.uneven_timing_vs_p0_sections_offsets', vs=vs, p0=len(self.segments), p1=fmt_offset(min(offs)), p2=fmt_offset(max(offs))))
             if self.lines_aligned:
-                return f"⚠ Uneven timing{vs}: {self.lines_aligned} lines are off; aligned line by line"
-            return f"⚠ Uneven timing{vs}: lines differ by a median {self.median_line_ms / 1000:.2f} s"
-        when = (f"subtitles appear {abs(self.offset_ms) / 1000:.1f} s "
-                f"{'early' if self.offset_ms > 0 else 'late'}")       # the fix moves them later → early now
+                return t_('sync_status_text.uneven_timing_vs_p0_lines_are', vs=vs, p0=self.lines_aligned)
+            return t_('sync_status_text.uneven_timing_vs_lines_differ_by', vs=vs, p0=self.median_line_ms / 1000)
+        when = (t_('sync_status_text.subtitles_appear_p0_1f_s_p1', p0=abs(self.offset_ms) / 1000, p1=t_('sync_status_text.early') if self.offset_ms > 0 else t_('sync_status_text.late')))       # the fix moves them later → early now
         rate = describe_ratio(self.ratio)
         if s == "offset":
-            return f"⚠ Constant offset{vs}: {when}"
+            return t_('sync_status_text.constant_offset_vs_when', vs=vs, when=when)
         if s == "drift":
-            return f"⚠ Speed drift{vs}: {rate}, about {abs(self.drift_ms) / 1000:.0f} s over the film"
-        return f"⚠ Offset and drift{vs}: {when}, {rate}"
+            return t_('sync_status_text.speed_drift_vs_rate_about_p0', vs=vs, rate=rate, p0=abs(self.drift_ms) / 1000)
+        return t_('sync_status_text.offset_and_drift_vs_when_rate', vs=vs, when=when, rate=rate)
 
     def fix_label(self) -> str:
         if len(self.segments) > 1:
-            return f"Fix it: {len(self.segments)} parts"
+            return t_('sync_fix_label.fix_it_p0_parts', p0=len(self.segments))
         if abs(self.ratio - 1) > 1e-6:
-            return f"Fix it: {describe_ratio(self.ratio)}" + (
+            return t_('sync_fix_label.fix_it_p0', p0=describe_ratio(self.ratio)) + (
                 f", {fmt_offset(self.offset_ms)}" if abs(self.offset_ms) >= IN_SYNC_MS else "")
-        return f"Fix it: shift {fmt_offset(self.offset_ms)}"
+        return t_('sync_fix_label.fix_it_shift_p0', p0=fmt_offset(self.offset_ms))
 
 
 def _block_overlaps(cs, times, lag_steps, n):
@@ -723,10 +717,10 @@ def match(ref_times, sub_times, detect_cuts=True, ratios=None, progress=None, ca
             progress(frac, text)
 
     if len(ref_times) < MIN_LINES or len(sub_times) < MIN_LINES:
-        res.notes.append("too few lines to compare")
+        res.notes.append(t_('sync_match.too_few_lines_to_compare'))
         res.elapsed = _time.time() - t_start
         return res
-    step(0.0, "Comparing the timing…")
+    step(0.0, t_('sync_match.comparing_the_timing'))
     res.duration_ms = int(sub_times[:, 1].max())
     k_c = COARSE_MS // STEP_MS
     maxlag_c = MAX_OFFSET_MS // COARSE_MS
@@ -746,7 +740,7 @@ def match(ref_times, sub_times, detect_cuts=True, ratios=None, progress=None, ca
     res.gain_before = float(_gain(res.overlap_before, dens))
     best = None
     for k, r in enumerate(ratios):
-        step(0.05 + 0.35 * k / len(ratios), "Comparing speeds…")
+        step(0.05 + 0.35 * k / len(ratios), t_('sync_match.comparing_speeds'))
         lags, g = search.gains(on_signal(sub_times * r, nc, COARSE_MS), 0)
         ok = np.abs(lags) <= maxlag_c
         j = int(np.argmax(np.where(ok, g, -9)))
@@ -780,7 +774,7 @@ def match(ref_times, sub_times, detect_cuts=True, ratios=None, progress=None, ca
         segs = _edge_parts(search, cs, scaled, segs, ratio, n, res.duration_ms, sc)
         segs = _refine_sections(cs, scaled, segs, ratio, n)
     segs = _merge_equal(segs)
-    step(0.95, "Checking the result…")
+    step(0.95, t_('sync_match.checking_the_result'))
 
     # 4. the map, the result and the status
     res.segments = segs
@@ -1031,7 +1025,7 @@ def _find_parts(search, scaled, nc, glag_c, cs, n, step, sc=1.0):
     pool = 1000 // COARSE_MS                        # emissions on a 1 s grid (max inside each second)
     rows, peaks = [], []
     for k, a in enumerate(starts):
-        step(0.4 + 0.45 * k / len(starts), "Looking for cuts…")
+        step(0.4 + 0.45 * k / len(starts), t_('sync_find_parts.looking_for_cuts'))
         piece = sub[a:a + w]
         if piece.sum() < MIN_DIALOGUE * len(piece):
             rows.append(None)
@@ -1291,7 +1285,7 @@ def _status(res: MatchResult) -> str:
 
 def _map_label(res: MatchResult) -> str:
     if res.lines_aligned:
-        return f"{res.lines_aligned} lines aligned line by line" + (
+        return t_('sync_map_label.p0_lines_aligned_line_by_line', p0=res.lines_aligned) + (
             "" if len(res.segments) == 1 else f", {len(res.segments)} parts")
     if len(res.segments) > 1:
         return f"{len(res.segments)} parts" + ("" if abs(res.ratio - 1) < 1e-6 else f", {describe_ratio(res.ratio)}")
