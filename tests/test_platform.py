@@ -50,6 +50,25 @@ def test_nuitka_build_counts_as_frozen(app_mod, monkeypatch):
     assert ("Windows exe" if os.name == "nt" else "Linux build") in line and "running from source" not in line
 
 
+def test_restart_now_starts_the_real_program(app_mod, monkeypatch):
+    """NB1: under Nuitka sys.executable names a python.exe that does not exist (v0.10.1 build); Restart now must start
+    the real program file: the exe alone when compiled, [python, the app file] from source."""
+    import types
+    nb = _load_app("srt_platform_nuitka2", compiled=True)
+    fake_exe = "C:/no/such/folder/python.exe"
+    started = []
+    for mod in (nb, app_mod):
+        monkeypatch.setattr(mod.sys, "executable", fake_exe if mod is nb else sys.executable)
+        monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
+        me = types.SimpleNamespace(_jobs={}, is_translating=False, _on_close=lambda: None)
+        mod.App._restart_app(me)
+    compiled_cmd, source_cmd = started
+    assert len(compiled_cmd) == 1 and compiled_cmd[0] != fake_exe and os.path.isfile(compiled_cmd[0])
+    assert compiled_cmd[0] == nb.program_path()
+    assert source_cmd == [sys.executable, str(_app_path().resolve())]
+    assert app_mod.program_path() == sys.executable
+
+
 # ── LX1: colour fonts on old Tk (MediaClinic v0.20.2 LX2) ───────────────
 
 def test_colour_fonts_skipped_only_where_tk_crashes(app_mod, tmp_path):

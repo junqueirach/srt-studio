@@ -3462,6 +3462,24 @@ def clamp_left(width_px: int, left_px: int) -> int:
     return max(LEFT_MIN_PX, min(left_px, max(LEFT_MIN_PX, hi)))
 
 
+def program_path() -> str:
+    """The running program file. Running from source: the Python interpreter. PyInstaller: sys.executable is the exe.
+    Nuitka (NB1): sys.executable names a python.exe in the program folder that does NOT exist (found in the v0.10.1
+    build: Restart now failed with WinError 2), so the exe's real path comes from Windows (GetModuleFileNameW)."""
+    if IS_COMPILED:
+        if os.name == "nt":
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(32768)
+                n = ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf))
+                if 0 < n < len(buf) and os.path.isfile(buf.value):
+                    return buf.value
+            except Exception:
+                pass
+        return os.path.abspath(sys.argv[0])
+    return sys.executable
+
+
 def _set_dpi_awareness():
     """Sharp text on 125 % / 150 % displays (Windows). Must run before the first Tk window."""
     if os.name != "nt":
@@ -7884,7 +7902,7 @@ class App(tk.Tk):
             messagebox.showinfo(t_('settings.restart_now'), t_('settings.finish_or_stop_the_running_job'),
                                 parent=self._settings_dlg if self._settings_dlg else self)
             return
-        cmd = [sys.executable] if IS_FROZEN else [sys.executable, str(Path(__file__).resolve())]
+        cmd = [program_path()] if IS_FROZEN else [sys.executable, str(Path(__file__).resolve())]
         self._on_close()
         try:
             subprocess.Popen(cmd, cwd=str(APP_DIR), close_fds=True,

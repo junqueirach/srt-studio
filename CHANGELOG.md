@@ -32,6 +32,7 @@ A new layout with one tab per service, Convert / Extract, and fixes for old enco
 - Convert after a sync or Fix all writes the subtitle as it is in the app (it wrote the file as loaded); a repeated batch no longer overwrites its own `.converted` file
 - Settings: the window was too short, so the Close button was hidden; the "SUBTITLES TABLE" heading of the Help had a short underline
 - Portuguese window at 1100 × 700: the Overview cards resized each other without end and the window froze; a few Portuguese / Spanish texts were cut (Fix tab, status chips)
+- Restart now in the Nuitka exe: it closed the app and started nothing (Nuitka's `sys.executable` names a `python.exe` that does not exist); the app now asks Windows for its own exe path
 
 ## v0.10.0 — not released yet
 
