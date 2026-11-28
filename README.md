@@ -3,7 +3,7 @@
 **Translate, fix, sync and convert subtitle files (SRT, ASS, WebVTT and more), and take subtitles straight from MKV/MP4 videos.**
 Interface in English, Portuguese (Brazil) and Spanish · Windows and Linux. Formerly *SRT Translator* (renamed in v0.9.0).
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) [![CI](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml) ![Version](https://img.shields.io/badge/version-0.10.1-brightgreen)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) [![CI](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml) ![Version](https://img.shields.io/badge/version-0.10.2-brightgreen)
 
 <p align="center"><img src="docs/screenshots/srt-studio.png" alt="SRT Studio: the Sync tab finds that a Spanish subtitle appears 1.0 s late against an English one" width="900"></p>
 

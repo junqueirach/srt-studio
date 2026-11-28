@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
 ╔═══════════════════════════════════════════════════════════╗
-║          SRT Studio  v0.10.1 — Desktop GUI                ║
+║          SRT Studio  v0.10.2 — Desktop GUI                ║
 ║     (formerly SRT Subtitle Translator, renamed in 0.9.0)  ║
 ║  Subtitle translation and repair, structure preserved:    ║
 ║  SRT · ASS/SSA · WebVTT · MicroDVD · SAMI · TTML          ║
 ║  Engines: Claude API · MyMemory (free)                    ║
 ║  Author:  Luiz Junqueira & Claude AI                      ║
 ╚═══════════════════════════════════════════════════════════╝
+
+v0.10.2 change (fix):
+  • DR1 dragging a file onto the window no longer crashes the app: the drop
+    handler only stores the paths (no tkinter call inside WM_DROPFILES) and a
+    timer opens them
 
 v0.10.1 changes (layout, Convert / Extract, fixes, interface languages):
   • LY1 new layout: the left side shows the subtitle, its numbers (At a glance),
@@ -121,6 +126,7 @@ v0.7.0 changes:
   • Claude calls use the official anthropic SDK (auto-retry, typed errors)
 """
 
+import collections
 import concurrent.futures
 import json
 import os
@@ -143,7 +149,7 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 # VERSION
 # ═══════════════════════════════════════════════════════════════════════
 
-APP_VERSION = "v0.10.1"
+APP_VERSION = "v0.10.2"
 APP_NAME    = "SRT Studio"          # formerly "SRT Subtitle Translator" (renamed in v0.9.0)
 APP_TITLE   = f"{APP_NAME}  {APP_VERSION}"
 APP_ID      = "SRTStudio.App"       # Windows taskbar identity (icon grouping)
@@ -510,6 +516,7 @@ def tab_dots(jobs: dict, log_unread, log_tab: int) -> dict:
 
 
 LOG_CAP = 20_000                          # v0.10.1 (LG1): lines kept in the Log tab (oldest dropped)
+DROP_POLL_MS = 150                        # v0.10.2 (DR1): how often waiting drops are opened (outside WM_DROPFILES)
 LOG_JOB_SOURCE = {"translate": "TRANSLATE", "sync": "SYNC", "tracks": "VIDEO", "ffmpeg": "FFMPEG", "names": "NAMES",
                   "convert": "CONVERT"}
 _LOG_PREFIX_SOURCE = (("Repair", "FIX"), ("Source check", "FIX"), ("Backup written", "FILE"), ("Sync", "SYNC"),
@@ -3277,15 +3284,18 @@ class FileDrop:
     """Files dropped onto a top-level window, through the plain shell message WM_DROPFILES.
     Replaces tkinterdnd2: its OLE drop target (RegisterDragDrop) could block for good while
     the window was being built when the previous run of the exe had been ended hard (Task
-    Manager, crash, power loss). on_drop(paths) runs on the Tk thread (from the window procedure).
-    Copied from MD Converter v0.3.0 (mdc_winsys.FileDrop), unchanged apart from IS_WIN."""
+    Manager, crash, power loss). Copied from MD Converter v0.3.0 (mdc_winsys.FileDrop).
+    v0.10.2 (DR1): the window procedure only stores the dropped paths in `pending`; the app takes them with take() from
+    an after() timer. It must never call tkinter: Explorer POSTS WM_DROPFILES, so the procedure runs inside Tk's event
+    loop (mainloop), and a tkinter call from there (0.10.1: after_idle) loses tkinter's saved thread state, so the next
+    Tk callback aborted Python (the exe crashed on every drop)."""
 
     WM_DROPFILES = 0x0233
     GWLP_WNDPROC = -4
 
-    def __init__(self, hwnd: int, on_drop):
+    def __init__(self, hwnd: int):
         self.hwnd = hwnd
-        self.on_drop = on_drop
+        self.pending = collections.deque()      # lists of paths, oldest first; filled by the window procedure only
         self._old = None
         self._proc = None
         if os.name != "nt" or not hwnd:
@@ -3317,11 +3327,8 @@ class FileDrop:
                         paths.append(buf.value)
                 finally:
                     sh.DragFinish(wp)
-                try:
-                    if paths:
-                        self.on_drop(paths)
-                except Exception:
-                    pass
+                if paths:
+                    self.pending.append(paths)    # nothing else here: no tkinter call (see the class note)
                 return 0
             return u.CallWindowProcW(self._old, h, msg, wp, lp)
 
@@ -3335,6 +3342,11 @@ class FileDrop:
     @property
     def active(self) -> bool:
         return self._proc is not None
+
+    def take(self):
+        """The oldest drop not yet handled (a list of paths), or None. Call it on the Tk thread, outside the window
+        procedure (an after() timer)."""
+        return self.pending.popleft() if self.pending else None
 
     def release(self) -> None:
         """Gives the window its own procedure back (before it is destroyed)."""
@@ -3825,6 +3837,12 @@ class App(tk.Tk):
 
     def _on_close(self):
         save_config(self._settings_snapshot())
+        if getattr(self, "_drop_after", None):   # v0.10.2 (DR1): the drop timer, cancelled in Tcl before release()
+            try:
+                self.tk.call("after", "cancel", self._drop_after)
+            except tk.TclError:
+                pass
+            self._drop_after = None
         if getattr(self, "_file_drop", None) is not None:    # v0.10.1 (AF2): give the window its procedure back
             self._file_drop.release()
         if getattr(self, "_pl_after", None):     # v0.10.1 (PG1): cancel in Tcl (CLAUDE.md section 4)
@@ -3941,6 +3959,7 @@ class App(tk.Tk):
         Tooltip(self._paned, t_('ui.drag_the_divider_to_make_either'))
         self._dnd_ok = False                     # v0.10.1 (AF2): set when the window exists (_enable_file_drop)
         self._file_drop = None
+        self._drop_after = None                  # v0.10.2 (DR1): the timer that opens waiting drops
         self._update_drop_text()
         self.after(150, self._enable_file_drop)
 
@@ -8493,17 +8512,29 @@ class App(tk.Tk):
         """v0.10.1 (AF2): files dropped anywhere on the window (WM_DROPFILES; no OLE, no tkinterdnd2)."""
         try:
             self.update_idletasks()
-            self._file_drop = FileDrop(hwnd_of(self.winfo_id()), self._on_drop_paths)
+            self._file_drop = FileDrop(hwnd_of(self.winfo_id()))
             self._dnd_ok = self._file_drop.active
+            if self._dnd_ok:
+                self._drop_after = self.after(DROP_POLL_MS, self._poll_drops)
         except Exception as e:
             self._dnd_ok = False
             self._log(t_('enable_file_drop.drag_and_drop_could_not_be', e=e), "warn")
         self._update_drop_text()
 
-    def _on_drop_paths(self, paths: list):
-        """Called from the window procedure: the work runs a moment later, outside it, so the questions an open can
-        ask (names, frame rate, how the letters are read) never run inside WM_DROPFILES."""
-        self.after_idle(lambda: self._on_drop_paths_now(list(paths)))
+    def _poll_drops(self):
+        """v0.10.2 (DR1): every DROP_POLL_MS, outside the window procedure, take one waiting drop and open it (so the
+        questions an open can ask never run inside WM_DROPFILES, and the procedure itself never calls tkinter)."""
+        self._drop_after = None
+        fd = self._file_drop
+        if fd is None or not fd.active:
+            return
+        paths = fd.take()
+        try:
+            if paths:
+                self._on_drop_paths_now(list(paths))
+        finally:
+            if self._file_drop is fd and fd.active:
+                self._drop_after = self.after(DROP_POLL_MS, self._poll_drops)
 
     def _on_drop_paths_now(self, paths: list):
         """One file → open it (subtitle or video). Several files on Convert / Extract (Several files…) → the list."""

@@ -2,6 +2,13 @@
 
 All notable changes to SRT Studio (SRT Translator until v0.8.1). Dates are release dates.
 
+## v0.10.2 — not released yet
+
+A fix release for drag and drop.
+
+### Fixed
+- **Dragging a file onto the window crashed the app** (0.10.1, Windows, exe and source). Windows delivers a drop inside Tk's own event loop, and the drop handler made a Tk call there, which made Python abort at the next Tk event. The handler now only stores the dropped paths and a short timer opens them. New test: a drop posted the way Explorer sends it, through the running window (the old test sent it from outside the event loop and so never saw the crash)
+
 ## v0.10.1 — 2026-11-28
 
 A new layout with one tab per service, Convert / Extract, and fixes for old encodings, refused lines, right-to-left output and sync to a video.

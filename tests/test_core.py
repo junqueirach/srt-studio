@@ -386,7 +386,7 @@ def test_loader_sorts_versions_as_numbers(tmp_path):
 
 
 def test_loader_picks_this_version():
-    assert st.APP_VERSION == "v0.10.1"
+    assert st.APP_VERSION == "v0.10.2"
 
 
 # ── v0.8.1 · A1: safe writes ────────────────────────────────────────
@@ -632,7 +632,7 @@ needs_media = pytest.mark.skipif(not MEDIA.exists(), reason="local test media no
 
 
 def test_app_renamed():
-    assert st.APP_NAME == "SRT Studio" and st.APP_VERSION == "v0.10.1"
+    assert st.APP_NAME == "SRT Studio" and st.APP_VERSION == "v0.10.2"
     assert st.CONFIG_PATH.name == ".srt_studio_config.json"
 
 
@@ -1247,7 +1247,7 @@ def test_x5_identity_constants():
     assert st.APP_REDDIT == "https://www.reddit.com/r/SRTStudio/"
     assert st.APP_LICENCE == "MIT" and len(st.APP_FEATURES) >= 6
     info = st.app_version_info("8.6.13")
-    assert info.startswith("SRT Studio 0.10.1 · ") and "Python " in info and "Tk 8.6.13" in info
+    assert info.startswith("SRT Studio 0.10.2 · ") and "Python " in info and "Tk 8.6.13" in info
     assert "srt-translator/" not in pathlib.Path(st.__file__).read_text(encoding="utf-8")
 
 
@@ -2458,6 +2458,68 @@ def test_af2_drop_opens_the_file_and_no_tkinterdnd2(gui_app, tmp_path):
     assert all(name != "tkinterdnd2" for name, *_ in st.REQUIRED_PACKAGES)
     req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "tkinterdnd2" not in req
+
+
+_DROP_CHILD = r'''
+import ctypes, importlib.util, os, sys, time
+from ctypes import wintypes
+spec = importlib.util.spec_from_file_location("srt_drop_child", sys.argv[1])
+st = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(st)
+home, f = sys.argv[2], sys.argv[3]
+st.CONFIG_PATH = st.Path(home) / ".srt_studio_config.json"
+st.OLD_CONFIG_PATH = st.Path(home) / ".srt_translator_config.json"
+st.App._startup_refresh = lambda self: None
+k, u = ctypes.windll.kernel32, ctypes.windll.user32
+k.GlobalAlloc.restype = ctypes.c_void_p
+k.GlobalLock.argtypes = [ctypes.c_void_p]
+k.GlobalLock.restype = ctypes.c_void_p
+k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+app = st.App()
+t0, state = time.time(), {"posted": False, "seen": 0}
+def tick():
+    if not state["posted"] and app._file_drop is not None:
+        data = (f + "\0\0").encode("utf-16-le")
+        blob = (20).to_bytes(4, "little") + bytes(8) + bytes(4) + (1).to_bytes(4, "little") + data
+        h = k.GlobalAlloc(0x0042, len(blob))
+        ctypes.memmove(k.GlobalLock(h), blob, len(blob))
+        k.GlobalUnlock(h)
+        u.PostMessageW(app._file_drop.hwnd, 0x0233, h, None)
+        state["posted"] = True
+    if app.input_path == f:
+        state["seen"] += 1
+        if state["seen"] >= 3:                    # a few more Tk timer callbacks after the open: the crash came there
+            print("OPENED", flush=True)
+            os._exit(0)
+    if time.time() - t0 > 40:
+        print("TIMEOUT", app.input_path, flush=True)
+        os._exit(2)
+    app.after(150, tick)
+app.after(1000, tick)
+app.mainloop()
+'''
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="WM_DROPFILES is Windows only")
+def test_af2_real_drop_through_the_tk_event_loop(tmp_path):
+    """v0.10.2 (DR1): Explorer POSTS WM_DROPFILES, so Tk's event loop (inside mainloop) runs the FileDrop window
+    procedure. In 0.10.1 the drop handler called tkinter (after_idle) from there; tkinter lost its saved thread state
+    and the next Tk callback aborted Python ("PyEval_RestoreThread ... thread state is NULL"; the exe: 0xc0000409).
+    The SendMessageW test above never ran inside mainloop, so it passed. Here the child process must open the file and
+    keep running; a crash ends it with a non-zero code."""
+    import subprocess
+    home = tmp_path / "home"
+    home.mkdir()
+    f = tmp_path / "Dropped Film.en.srt"
+    f.write_text(CV_SAMPLE, encoding="utf-8")
+    child = tmp_path / "drop_child.py"
+    child.write_text(_DROP_CHILD, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    env.update(USERPROFILE=str(home), HOME=str(home), PYTHONFAULTHANDLER="1")
+    r = subprocess.run([sys.executable, str(child), st.__file__, str(home), str(f)], env=env, capture_output=True,
+                       text=True, timeout=90)
+    assert r.returncode == 0 and "OPENED" in r.stdout, (r.returncode, r.stdout[-500:], r.stderr[-1500:])
 
 
 def test_ly1_problem_summary_plurals():
