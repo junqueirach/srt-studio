@@ -2,7 +2,7 @@
 
 All notable changes to SRT Studio (SRT Translator until v0.8.1). Dates are release dates.
 
-## v0.10.1 — not released yet
+## v0.10.1 — 2026-11-28
 
 A new layout with one tab per service, Convert / Extract, and fixes for old encodings, refused lines, right-to-left output and sync to a video.
 
@@ -34,7 +34,7 @@ A new layout with one tab per service, Convert / Extract, and fixes for old enco
 - Portuguese window at 1100 × 700: the Overview cards resized each other without end and the window froze; a few Portuguese / Spanish texts were cut (Fix tab, status chips)
 - Restart now in the Nuitka exe: it closed the app and started nothing (Nuitka's `sys.executable` names a `python.exe` that does not exist); the app now asks Windows for its own exe path
 
-## v0.10.0 — not released yet
+## v0.10.0 — 2026-10-18
 
 Sync: fix the timing of a subtitle, against another subtitle, the video's audio or a track inside a video; and subtitles taken straight from MKV/MP4.
 
