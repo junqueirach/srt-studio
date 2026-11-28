@@ -1,17 +1,17 @@
 # SRT Studio
 
-**Translate, repair and sync subtitle files (SRT, ASS, WebVTT and more), and take subtitles straight from MKV/MP4 videos.**
-Formerly *SRT Translator* (renamed in v0.9.0).
+**Translate, fix, sync and convert subtitle files (SRT, ASS, WebVTT and more), and take subtitles straight from MKV/MP4 videos.**
+Interface in English, Portuguese (Brazil) and Spanish · Windows and Linux. Formerly *SRT Translator* (renamed in v0.9.0).
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Python](https://img.shields.io/badge/Python-3.9%2B-blue) [![CI](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml) ![Version](https://img.shields.io/badge/version-0.10.1-brightgreen)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey) [![CI](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/junqueirach/srt-studio/actions/workflows/ci.yml) ![Version](https://img.shields.io/badge/version-0.10.1-brightgreen)
 
-<p align="center"><img src="docs/screenshots/srt-studio.png" alt="SRT Studio screenshot" width="900"></p>
+<p align="center"><img src="docs/screenshots/srt-studio.png" alt="SRT Studio: the Sync tab finds that a Spanish subtitle appears 1.0 s late against an English one" width="900"></p>
 
-**Download for Windows:** get the latest `SRT-Studio-<version>-win64.zip` from the [latest release](https://github.com/junqueirach/srt-studio/releases/latest). Unzip it, open the `SRT Studio` folder and double-click `SRT Studio.exe`. No Python needed. The SHA-256 checksum is in the release notes. For the Claude engine you need your own API key (see Quick start).
+**Download for Windows:** get `SRT-Studio-<version>-win64.zip` (about 46 MB) from the [latest release](https://github.com/junqueirach/srt-studio/releases/latest). Unzip it, open the `SRT Studio` folder and double-click `SRT Studio.exe`. No Python needed. Each download has a `.sha256` file next to it to check it (PowerShell: `Get-FileHash SRT-Studio-<version>-win64.zip`). For the Claude engine you need your own API key (see Quick start).
 
 > **Windows SmartScreen:** the file is not code-signed, so Windows may show "Windows protected your PC". Click **More info**, then **Run anyway**. You can also run the app from source (see Quick start) and read every line of the code first. From v0.10.1 the Windows exe is built with Nuitka (the Python code compiled to C), which antivirus programs flag far less often than the former PyInstaller build.
 
-**Linux:** get `SRT-Studio-<version>-linux-x64.tar.gz` from the same release (built on Ubuntu 22.04: it runs on that release and newer distributions), then `tar -xzf SRT-Studio-<version>-linux-x64.tar.gz` and start `SRT Studio/SRT Studio`. Or run it from source with the launcher:
+**Download for Linux:** get `SRT-Studio-<version>-linux-x64.tar.gz` from the same release (built on Ubuntu 22.04: it runs on that release and newer distributions; check it with `sha256sum -c` and its `.sha256` file), then `tar -xzf SRT-Studio-<version>-linux-x64.tar.gz` and start `SRT Studio/SRT Studio`. Or run it from source with the launcher:
 
 ```
 sudo apt install python3-tk python3-venv ffmpeg xdg-utils     # Debian / Ubuntu (Fedora: python3-tkinter)
@@ -23,14 +23,23 @@ On Linux FFmpeg comes from the system (no download), drag and drop is not availa
 
 ## How it works
 
-1. Open a subtitle (**Open…**, Ctrl+O, **Recent ▾**, or drop it on the window), or a video with **From video…** and pick one of its subtitle tracks. Format, encoding, language and block count are shown as small labels, and the file is checked for problems and for its timing.
-2. If the **Repair** line shows problems, **Review…** lists them and **Repair** fixes them in the app. If the timing is off, the **Sync** tab fixes it (see *Sync* below).
-3. Pick the target language, the provider and, for Claude, the model. Check the cost estimate; optionally run a 20-block **Sample** (from the busiest dialogue in the middle, or from the start).
-4. Press **Start**. Blocks are translated in parallel batches, checked, repaired if needed and saved as `Movie.pt-BR.srt` (or `.ass`, `.vtt`… in the source's own format). A finish message shows the real cost.
+<p align="center"><img src="docs/screenshots/how-it-works.png" alt="Open, check / fix / sync, translate, save or convert" width="900"></p>
+
+1. Open a subtitle (**Open…**, Ctrl+O, **Recent ▾**, or drop it on the window on Windows), or a video with **Sub from video…** and pick one of its subtitle tracks. The left side shows the file (format, encoding, blocks, language), **At a glance** statistics and its **Status**: sync, source check and translation.
+2. The **Overview** tab has a card per service with its state and the next step. If the source check found problems, the **Fix** tab lists them by kind: **Fix all**, **Undo**, **Save repaired copy…**. If the timing is off, the **Sync** tab fixes it (see *Sync* below).
+3. On the **Translate** tab pick the target language, the provider and, for Claude, the model. Check the cost estimate; optionally run a 20-block **Sample** (from the busiest dialogue in the middle, or from the start).
+4. Press **Start translation** (it becomes **■ Stop** while it runs). Blocks are translated in parallel batches, checked, repaired if needed and saved as `Movie.pt-BR.srt` (or `.ass`, `.vtt`… in the source's own format). A finish message shows the real cost and any line the model declined (kept in the original and marked ⚑).
+5. **Convert / Extract** saves the subtitle in another format, converts several files at once, or takes subtitle tracks out of a video.
+
+<p align="center"><img src="docs/screenshots/srt-studio-overview.png" alt="The Overview tab: one card per service above the subtitles table" width="900"></p>
 
 ## What it does
 
-- **Interface in English, Portuguese (Brazil) and Spanish** (follows Windows; Settings → General → Interface language)
+- **Interface in English, Portuguese (Brazil) and Spanish** (follows the Windows language or the Linux locale; Settings → General → Interface language)
+- **Windows and Linux**: a Windows exe and a Linux download; on both it can also run from source
+- **Convert / Extract**: save a subtitle as SRT, ASS, SSA, WebVTT, MicroDVD, MPL2, TMP, TTML or JSON with a preview of what a format cannot keep; convert many files at once (more formats through FFmpeg); take subtitle tracks out of a video in any format
+- **Old encodings**: files in old Windows code pages (Central European, Cyrillic, Greek, Turkish, Hebrew, Arabic) are read correctly; when the app is not sure it shows the possible readings and asks
+- **Right-to-left output** for Hebrew and Arabic translations (direction marks: Smart, Basic players, Off)
 - **Every text subtitle format**: SRT, ASS/SSA (styles, positions and comments kept), WebVTT, MicroDVD, SAMI, TTML, MPL2/TMP. Output in the same format or always SRT. Picture subtitles (PGS `.sup`, VobSub) need OCR and are not supported
 - **Source check and repair**: text without a timing line (kept, never dropped), unreadable or reversed timings, zero durations, overlaps, wrong order, bad numbering, and ad or credit lines such as "Subtitles by … www.OpenSubtitles.org". Repair works in memory; *Save repaired copy…* writes a `.bak` first when it replaces the original
 - **Sync**: fix subtitles that appear too early or too late, drift (another frame rate) or were made for another cut of the film, automatically against another subtitle that is in sync (any language), against the **video's audio**, or against a subtitle track inside a video; or by hand (offset, frame rate, two points). Check one file or a whole folder. See *Sync* below
@@ -56,7 +65,7 @@ The first run offers to install the packages the app needs if they are missing (
 pip install -r requirements.txt
 ```
 
-Sync to the video and subtitles inside videos also need **FFmpeg**. It is not bundled: the first time a feature needs it, the app offers to download it (about 81 MB, checked against a fixed SHA-256, stored in `~/.srt_studio/tools/ffmpeg`) or lets you choose an `ffmpeg.exe` you already have. A copy on the PATH is found by itself.
+Sync to the video, subtitles inside videos and some Convert formats also need **FFmpeg**. It is not bundled. On Windows, the first time a feature needs it, the app offers to download it (about 81 MB, checked against a fixed SHA-256, stored in `~/.srt_studio/tools/ffmpeg`) or lets you choose an `ffmpeg.exe` you already have. On Linux it uses the system's FFmpeg (`sudo apt install ffmpeg`). A copy on the PATH is found by itself.
 
 For the Claude engine you need an API key from [console.anthropic.com](https://console.anthropic.com). Enter it in **⚙ Settings** or set the `ANTHROPIC_API_KEY` environment variable. The key is kept in `~/.srt_studio_config.json`, outside this repository, and is sent only to `api.anthropic.com`. On the first start after the rename, the settings of SRT Translator (`~/.srt_translator_config.json`) are imported once; the old file is left as it was.
 
@@ -91,7 +100,7 @@ After every run each block is compared with its source:
 - missing or empty lines, lost formatting tags
 - names from the preserve list that disappeared
 
-Blocks with these problems are sent back to Claude once, in small groups. Whatever remains is listed in the Log and marked ⚑ in the Subtitles tab. A batch whose output was cut off by the token limit is split in half and retried automatically.
+Blocks with these problems are sent back to Claude once, in small groups. Whatever remains is listed in the Log and marked ⚑ in the Subtitles table. A batch whose output was cut off by the token limit is split in half and retried automatically. A line the model declines to translate no longer stops the run: the batch is sent again, then split down to that line; if it is still declined it stays in the original language, is marked ⚑ and is listed in the finish message.
 
 ## Models and pricing
 
@@ -119,7 +128,7 @@ Typical cost, measured on a 903-block, 90-minute documentary translated to Brazi
 The Sync tab compares timing only (when text is on screen), so the reference can be in any language.
 
 - **To another subtitle**: a subtitle that is in sync with your video. The app finds a constant offset, a different speed (frame rate), cuts and inserted scenes (another version of the film) and uneven timing, and shows one verdict with a **Fix it** button. When the reference shares the line timing (the same file, or a translation that kept it), each line is aligned to its counterpart.
-- **To the video**: the app finds where people speak in the audio track (the centre channel of 5.1 sound, where film dialogue is) and matches the subtitle to it. Reading the audio takes about 20–60 s for a film and is kept for the next time.
+- **To the video**: if the video has a text subtitle track (any language), the subtitle is synced to that track, which is usually exact. Otherwise the app finds where people speak in the audio track (the centre channel of 5.1 sound, where film dialogue is) and matches the subtitle to it; reading the audio takes about 20–60 s for a film and is kept for the next time. The result says which was used, and a tick box keeps the audio.
 - **Track in a video**: a subtitle track inside an MKV or MP4 used as the reference.
 - **Check sync / Check a folder…**: the same comparison, status only; nothing is changed.
 - **Shift, Frame rate, Two points**: by hand, with a live preview.
@@ -139,17 +148,16 @@ Cue lines written as `[door slams]`, `(laughs)` or `APPLAUSE` are translated and
 ## Development
 
 ```
-pip install -r requirements.txt pytest
+pip install -r requirements.txt pytest pyflakes
 python -m pytest tests -v
 python tools/make_icon.py        # rebuilds assets/icon.ico and icon-small.ico from the drawing (needs Pillow)
-python tools/gui_harness.py <app.py> <work> <shots>   # drives the real window with fake engines (Windows; see its header)
 ```
 
-`tests/test_sync.py` tests the sync engine on synthetic films (offsets, frame rates, cuts, intros, jitter), `tests/test_media.py` the FFmpeg helpers (download with a fake server, cancel, checksum, probe, track extraction). `tests/test_core.py` covers parsing (all formats), repair, the AI notice, language detection, naming, cues, tags, the glossary, the pricing parser, the cost estimate and ledger, the batch protocol with a fake client, and quality control. No API key or network is needed. Some tests use the local `test media` folder when it exists and are skipped otherwise.
+`tests/test_sync.py` tests the sync engine on synthetic films (offsets, frame rates, cuts, intros, jitter), `tests/test_media.py` the FFmpeg helpers (download with a fake server, cancel, checksum, probe, track extraction). `tests/test_core.py` covers parsing (all formats), repair, the AI notice, language detection, naming, cues, tags, the glossary, the pricing parser, the cost estimate and ledger, the batch protocol with a fake client, quality control and, with a window, the tabs and dialogs. `tests/test_i18n.py` checks the three interface languages (every text has a key, placeholders match, nothing left untranslated), `tests/test_lint.py` runs pyflakes, and `tests/test_platform.py` the Windows exe and Linux parts (and that every file parses with Python 3.10). No API key or network is needed. Some tests use the local `test media` folder when it exists and are skipped otherwise. GitHub Actions runs the whole suite on Ubuntu with Python 3.10 and 3.12 under a virtual display, and builds the Linux download.
 
 ## Project facts
 
-- Built in small steps, from a command-line script (`archive/versions/srt_translator R0 (no GUI).py`) to the GUI in v0.6.0, the quality-control release v0.7.0, the one-screen redesign in v0.8.0, the fixes in v0.8.1, in v0.9.0 the new name, layout and icon, all text subtitle formats, source repair and the AI notice, in v0.9.1 honest failure reports, the About window and a polished window, and in v0.10.0 sync (to a subtitle, to the video's audio, to a track inside a video) and subtitles taken straight from videos
+- Built in small steps, from a command-line script (`archive/versions/srt_translator R0 (no GUI).py`) to the GUI in v0.6.0, the quality-control release v0.7.0, the one-screen redesign in v0.8.0, the fixes in v0.8.1, in v0.9.0 the new name, layout and icon, all text subtitle formats, source repair and the AI notice, in v0.9.1 honest failure reports, the About window and a polished window, in v0.10.0 sync (to a subtitle, to the video's audio, to a track inside a video) and subtitles taken straight from videos, and in v0.10.1 the new layout with one tab per service, Convert / Extract, the interface in English, Portuguese and Spanish, old encodings, right-to-left output, a Nuitka-built Windows exe and the Linux version
 - `web-prototype/` holds an early React version of the interface
 - Changes per version are in [CHANGELOG.md](CHANGELOG.md)
 - The app is split into `srt_studio.py` (the window), `srt_sync.py` (timing and the matching engine, no window code), `srt_media.py` (FFmpeg), `srt_i18n.py` (interface languages, number marks) and `srt_i18n_catalog.py` (the texts in English, Portuguese and Spanish)
@@ -158,7 +166,8 @@ python tools/gui_harness.py <app.py> <work> <shots>   # drives the real window w
 ## Third-party software
 
 - **FFmpeg** (downloaded on demand, never bundled): the LGPL build `n8.1.3` from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), licensed under the **GNU LGPL v2.1 or later**. Its licence file is kept next to it in `~/.srt_studio/tools/ffmpeg`. FFmpeg is a trademark of Fabrice Bellard; see [ffmpeg.org](https://ffmpeg.org/legal.html).
-- **webrtcvad** (speech detection, MIT), **numpy** (BSD), **pysubs2** (MIT), **anthropic** and **requests** (Apache 2.0). Drag and drop uses Windows' own `WM_DROPFILES` (since v0.10.1; tkinterdnd2 is no longer used).
+- **webrtcvad** (speech detection, MIT), **numpy** (BSD), **pysubs2** (MIT), **anthropic** (the Claude SDK, MIT), **requests** (Apache 2.0). Drag and drop uses Windows' own `WM_DROPFILES` (since v0.10.1; tkinterdnd2 is no longer used).
+- The Windows exe is built with **Nuitka** (Apache 2.0); the Linux download with **PyInstaller** (GPL with an exception that allows any licence for the built program). The anthropic SDK ships inside the exe as plain Python files.
 
 ---
 
