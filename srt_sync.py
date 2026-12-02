@@ -401,7 +401,7 @@ def build_report(info: dict) -> str:
             for a, b, off in info["segments"]:
                 add(f"    {fmt_ms(a)[:8]} – {fmt_ms(b)[:8]}   {fmt_offset(off)}")
         if info.get("confidence") is not None:
-            add(f"  Confidence: {info['confidence']:.2f}")
+            add(f"  Confidence: {info['confidence']:.1%}")          # v0.10.2 (user): 61.4 % instead of 0.614
         if info.get("overlap"):
             before, after = info["overlap"]
             add(t_('sync_report.overlap_with_the_reference_before_2f', before=before, after=after))
@@ -464,6 +464,17 @@ PROOF_RANGE_MS = 600_000           # … other offset within ±10 min of it
 SHORT_CUT_MARGIN = 0.20            # a part of only 2 windows (4.5 min) must match even more clearly
 NEAR_BEST = 0.10                   # an offset within this of a window's best is a candidate there …
 MIN_PART_GAIN = 0.30               # … when its gain is at least this
+# v0.10.2 (SR1): the cut search scores windows by NCC (_Search.ncc); measured on 8 films (Plan Assets/SR1): the true
+# offset scores ≈ 0.3–0.5 against speech and ≈ 0.6–0.95 against a subtitle, within ≈ 0.01–0.12 of the window's best
+NCC_NEAR_BEST = 0.10               # an offset within this of a window's best NCC is a candidate there …
+NCC_MIN_PART = 0.15                # … when its NCC is at least this
+NCC_CUT_GAIN = 0.15                # a part must beat the global offset by this NCC in its windows
+NCC_CUT_MARGIN = 0.12              # the proof (_part_proves_itself), in NCC: a part of ≥ 3 windows …
+NCC_SHORT_CUT_MARGIN = 0.15        # … of 2 windows …
+NCC_EDGE_MARGIN = 0.15             # … of 1 window at the very start or end
+NCC_SHORT_MIN_LINES = 15           # a part of 1 or 2 windows also needs this many lines (SR1: chance peaks of an
+                                   # unrelated subtitle or of 3 to 7 credit lines beat the rest by 0.10 to 0.18)
+NCC_NEAR_GAIN = 0.08               # a section < 1.5 s from its neighbour must beat the neighbour by this
 NEAR_LAG_MS = 1_500                # parts closer than this differ by uneven timing, not by a cut …
 NEAR_GAIN = 0.10                   # … and need this much better overlap than at the neighbouring offset
 IN_SYNC_MS = 200                   # "in sync": every offset below 0.2 s
@@ -479,6 +490,14 @@ SEC_RANGE_MS = 2_000               # … each may move up to ±2 s from its part
 SEC_GAIN = 0.10                    # … when that gives at least 10 % more overlap …
 SEC_MIN_MS = 250                   # … and moves it by at least 0.25 s …
 SEC_AGREE_MS = 200                 # … and the next section agrees within 0.2 s
+SEC_WEAK_RUN = 3                   # … or, with any gain, this many sections in a row …
+SEC_WEAK_SPREAD_MS = 300           # … agree within this (v0.10.2, SR1: dense lines barely change the overlap) …
+SEC_WEAK_LINES = 10                # … each with this many lines …
+SEC_WEAK_HIT_MS = 150              # … and, to a subtitle, the move puts more line starts within 0.15 s of a
+SEC_WEAK_HIT_GAIN = 0.10           #     reference line start: at least 10 % of the run's lines more (T4: a loosely
+                                   #     timed file found a 0.3 s step there that its own video does not have).
+                                   #     Not to a video: on random ±0.3 s line errors speech noise formed such runs
+                                   #     (2 of 42 jitter files got worse), and speech starts did not tell them apart
 EDGE_MARGIN = 0.10                 # a one-window part at the very start or end (a different intro) needs this
 EDGE_MS = 240_000                  # the first and last 4 minutes are checked on their own (a different intro)
 EDGE_GAIN = 0.30                   # … and must match this much better at their own offset
@@ -625,6 +644,10 @@ def _overlap_curve(cs, times, lag, n, radius):
     a0 = np.floor(times[:, 0] / STEP_MS).astype(np.int64)
     b0 = np.ceil(times[:, 1] / STEP_MS).astype(np.int64)
     d = np.arange(-radius, radius + 1)
+    if len(d) * len(times) <= 2_000_000:      # all lags at once (the loop below did one lag per step: slow)
+        sh = (d + lag)[:, None]
+        v = (cs[np.clip(b0[None, :] + sh, 0, n)] - cs[np.clip(a0[None, :] + sh, 0, n)]).sum(axis=1)
+        return d, v.astype(float)
     v = np.array([float((cs[np.clip(b0 + lag + k, 0, n)] - cs[np.clip(a0 + lag + k, 0, n)]).sum()) for k in d])
     return d, v
 
@@ -664,6 +687,59 @@ class _Search:
         self.neg = MAX_OFFSET_MS // COARSE_MS          # the piece may also start before the reference
         self.L = _fft_len(self.n + WIN_MS // COARSE_MS + self.neg)
         self.fr = np.fft.rfft(ref_c, self.L)
+        self.csr = np.concatenate([[0.0], np.cumsum(ref_c, dtype=np.float64)])     # for ncc(): reference on-time
+        self._ry = {}                                    # ncc(): window length → reference side
+
+    def ncc(self, piece, at):
+        """v0.10.2 (SR1): like gains(), but the normalised cross-correlation of the piece with the reference stretch
+        under it: (overlap − expected) / √(var·var) of the two on/off signals. gains() only asks how much of the
+        piece lands on reference text, so a sparse piece scored 1.0 wherever the reference is dense (long lines;
+        on the audio path, music heard as speech) and such places beat the true one; NCC also counts the reference
+        text the piece leaves uncovered. A stretch with no variation (all text or none) scores 0."""
+        np = _np()
+        w = len(piece)
+        on = float(piece.sum())
+        if on <= 0 or w == 0:
+            return None
+        L, fr = self.L, self.fr
+        if w + self.n + self.neg > L:
+            L = _fft_len(self.n + w + self.neg)
+            fr = np.fft.rfft(self.ref, L)
+        c = np.fft.irfft(fr * np.conj(np.fft.rfft(piece, L)), L)
+        c = np.concatenate([c[L - self.neg:], c[:self.n]])
+        ent = self._ry.get(w)            # the reference side depends only on the window length: computed once
+        if ent is None:
+            pos = np.arange(-self.neg, self.n)
+            ry = (self.csr[np.clip(pos + w, 0, self.n)] - self.csr[np.clip(pos, 0, self.n)]) / w
+            ent = self._ry[w] = (pos, ry, ry * (1 - ry))
+        pos, ry, vy = ent
+        px = on / w
+        den = np.sqrt(px * (1 - px) * vy)
+        v = np.where(den > 1e-9, (c / w - px * ry) / np.maximum(den, 1e-9), 0.0)
+        return pos - at, v
+
+    def ncc_band(self, piece, at, lag, radius):
+        """Like gains_band(), but NCC (see ncc()): only lags within ±radius of lag, with a small FFT."""
+        np = _np()
+        w = len(piece)
+        on = float(piece.sum())
+        if on <= 0 or w == 0:
+            return None
+        lo = at + lag - radius
+        hi = at + lag + radius + w
+        band = np.zeros(hi - lo, np.float64)
+        a, b = max(0, lo), min(self.n, hi)
+        if b > a:
+            band[a - lo:b - lo] = self.ref[a:b]
+        L = _fft_len(len(band) + w)
+        c = np.fft.irfft(np.fft.rfft(band, L) * np.conj(np.fft.rfft(piece, L)), L)[:len(band) - w + 1]
+        csb = np.concatenate([[0.0], np.cumsum(band)])
+        k = np.arange(len(c))
+        ry = (csb[k + w] - csb[k]) / w
+        px = on / w
+        den = np.sqrt(px * (1 - px) * ry * (1 - ry))
+        v = np.where(den > 1e-9, (c / w - px * ry) / np.maximum(den, 1e-9), 0.0)
+        return k + lo - at, v
 
     def gains(self, piece, at):
         """Gain for every lag (coarse steps) of `piece`, a signal that starts at coarse index `at`:
@@ -772,7 +848,8 @@ def match(ref_times, sub_times, detect_cuts=True, ratios=None, progress=None, ca
         g["to_ms"] = segs[k + 1]["from_ms"] if k + 1 < len(segs) else res.duration_ms
     if detect_cuts:
         segs = _edge_parts(search, cs, scaled, segs, ratio, n, res.duration_ms, sc)
-        segs = _refine_sections(cs, scaled, segs, ratio, n)
+        segs = _refine_sections(cs, scaled, segs, ratio, n, SEC_WEAK_LINES,
+                                None if reference == "audio" else np.sort(ref_times[:, 0]))
     segs = _merge_equal(segs)
     step(0.95, t_('sync_match.checking_the_result'))
 
@@ -810,7 +887,25 @@ def match(ref_times, sub_times, detect_cuts=True, ratios=None, progress=None, ca
     return res
 
 
-def _refine_sections(cs, scaled, segs, ratio, n):
+def _weak_run_fits(ref_starts, scaled, run, lag):
+    """A run of weakly moved sections (to a subtitle): the move must put clearly more line starts near a reference
+    line start. ref_starts None (a video): weak runs are not used (SR1)."""
+    if ref_starts is None:
+        return False
+    np = _np()
+    idx = np.concatenate([x[1] for x in run])
+    moved = np.concatenate([np.full(len(x[1]), x[3]) for x in run])
+
+    def hits(extra):
+        t = scaled[idx, 0] + (lag + extra) * STEP_MS
+        k = np.clip(np.searchsorted(ref_starts, t), 1, len(ref_starts) - 1)
+        d = np.minimum(np.abs(t - ref_starts[k - 1]), np.abs(ref_starts[k] - t))
+        return int((d <= SEC_WEAK_HIT_MS).sum())
+
+    return hits(moved) - hits(0) >= SEC_WEAK_HIT_GAIN * len(idx)
+
+
+def _refine_sections(cs, scaled, segs, ratio, n, weak_lines=10, ref_starts=None):
     """Uneven timing (T12): inside each part, 2-minute sections may sit up to ±2 s off. A section gets its own
     offset only when that clearly improves the overlap and the next section agrees; the change goes in the gap
     between two lines. Returns the parts, split where needed."""
@@ -833,9 +928,11 @@ def _refine_sections(cs, scaled, segs, ratio, n):
                 base = v[rad]
                 c = _plateau_centre(d, v)
                 better = v[rad + c] >= base * (1 + SEC_GAIN) + 1e-9 if base > 0 else v.max() > 0
-                secs.append([t0, idx, c if (better and abs(c) * STEP_MS >= SEC_MIN_MS) else 0])
+                big = abs(c) * STEP_MS >= SEC_MIN_MS
+                secs.append([t0, idx, c if (better and big) else 0,
+                             c if (big and v[rad + c] > base and len(idx) >= weak_lines) else 0])
             else:
-                secs.append([t0, idx, None])          # too few lines: follows its neighbours
+                secs.append([t0, idx, None, 0])       # too few lines: follows its neighbours
             t0 += SEC_HOP_MS
         # keep a moved section only when the next (or previous) one agrees
         vals = [x[2] for x in secs]
@@ -846,6 +943,16 @@ def _refine_sections(cs, scaled, segs, ratio, n):
             nb = [vals[j] for j in (i - 1, i + 1) if 0 <= j < len(vals) and vals[j]]
             if any(abs(c - o) * STEP_MS <= SEC_AGREE_MS for o in nb):
                 keep[i] = c
+        # v0.10.2 (SR1): with dense lines (FAQ) a step of 0.5 s gains only 1-4 % overlap, yet the step found is
+        # right; a smaller gain counts when three sections in a row point to the same step
+        weak = [x[3] for x in secs]
+        for i in range(len(weak) - SEC_WEAK_RUN + 1):
+            run = weak[i:i + SEC_WEAK_RUN]
+            if (all(run) and (max(run) - min(run)) * STEP_MS <= SEC_WEAK_SPREAD_MS and len({c > 0 for c in run}) == 1
+                    and _weak_run_fits(ref_starts, scaled, secs[i:i + SEC_WEAK_RUN], lag)):
+                for j in range(i, i + SEC_WEAK_RUN):
+                    if not keep[j]:
+                        keep[j] = weak[j]
         for i, c in enumerate(vals):       # sections without lines take their neighbours' value
             if c is None:
                 keep[i] = keep[i - 1] if i > 0 else 0
@@ -853,7 +960,7 @@ def _refine_sections(cs, scaled, segs, ratio, n):
             out.append(g)
             continue
         cur = None
-        for i, (t0, idx, _) in enumerate(secs):
+        for i, (t0, idx, _, _w) in enumerate(secs):
             off = (lag + keep[i]) * STEP_MS
             if cur is None:
                 cur = dict(g, offset_ms=int(off))
@@ -1030,7 +1137,7 @@ def _find_parts(search, scaled, nc, glag_c, cs, n, step, sc=1.0):
         if piece.sum() < MIN_DIALOGUE * len(piece):
             rows.append(None)
             continue
-        lags, g = search.gains(piece, a)
+        lags, g = search.ncc(piece, a)              # v0.10.2 (SR1): NCC, not the gain (see _Search.ncc)
         m = len(g) // pool * pool
         pooled = g[:m].reshape(-1, pool).max(axis=1)        # bin b: positions (b·pool − neg) …
         rows.append((a, pooled))
@@ -1065,7 +1172,7 @@ def _find_parts(search, scaled, nc, glag_c, cs, n, step, sc=1.0):
     allowed = np.zeros_like(E, dtype=bool)
     has_text = np.array([r is not None for r in rows])
     top = E.max(axis=1)
-    good = (E >= top[:, None] - (NEAR_BEST * sc)) & (E >= (MIN_PART_GAIN * sc)) & has_text[:, None]
+    good = (E >= top[:, None] - (NCC_NEAR_BEST * sc)) & (E >= (NCC_MIN_PART * sc)) & has_text[:, None]
     for j in range(len(centers)):
         col = good[:, j]
         i = 0
@@ -1083,7 +1190,7 @@ def _find_parts(search, scaled, nc, glag_c, cs, n, step, sc=1.0):
             edge = bool(len(text_rows)) and (i <= text_rows[0] or k >= text_rows[-1])
             rows_t = [r for r in range(i, k + 1) if has_text[r]]
             beats_global = j == gi or (bool(rows_t) and float(np.mean([E[r, j] - E[r, gi] for r in rows_t]))
-                                       >= (CUT_GAIN * sc))
+                                       >= (NCC_CUT_GAIN * sc))
             if j == gi or (beats_global and _part_proves_itself(search, scaled[sel], nc, centers, j, nb,
                                                                 int(has_text[i:k + 1].sum()), edge, sc)):
                 allowed[i:k + 1, j] = True
@@ -1157,7 +1264,7 @@ def _part_proves_itself(search, lines, nc, centers, j, neighbours, n_windows, ed
     a = int(lines[0, 0] / COARSE_MS)
     piece = on_signal(lines - a * COARSE_MS, int(lines[:, 1].max() / COARSE_MS) - a + 2, COARSE_MS)
     lag = centers[j]
-    got = search.gains_band(piece, a, lag, PROOF_RANGE_MS // COARSE_MS)
+    got = search.ncc_band(piece, a, lag, PROOF_RANGE_MS // COARSE_MS)      # v0.10.2 (SR1): NCC, as the windows
     if got is None:
         return False
     lags, g = got
@@ -1166,10 +1273,11 @@ def _part_proves_itself(search, lines, nc, centers, j, neighbours, n_windows, ed
     near = [c for c in (centers[m] for m in neighbours) if abs(c - lag) * COARSE_MS < NEAR_LAG_MS]
     if near:                                        # a small step: uneven timing, needs to beat the neighbour
         there = max(float(g[np.abs(lags - c) <= 2].max()) if (np.abs(lags - c) <= 2).any() else 0.0 for c in near)
-        return n_windows >= 3 and here - there >= (NEAR_GAIN * sc)
+        return n_windows >= 3 and here - there >= (NCC_NEAR_GAIN * sc)
     far = (np.abs(lags - lag) > 2 * tol) & (np.abs(lags - lag) <= PROOF_RANGE_MS // COARSE_MS)
-    need = (CUT_MARGIN * sc) if n_windows >= 3 else (SHORT_CUT_MARGIN * sc) if n_windows == 2 else (EDGE_MARGIN * sc)
-    if n_windows < 2 and not edge:
+    need = ((NCC_CUT_MARGIN * sc) if n_windows >= 3 else (NCC_SHORT_CUT_MARGIN * sc) if n_windows == 2
+            else (NCC_EDGE_MARGIN * sc))
+    if (n_windows < 2 and not edge) or (n_windows < 3 and len(lines) < NCC_SHORT_MIN_LINES):
         return False
     return bool(far.any()) and here - float(g[far].max()) >= need
 
@@ -1197,9 +1305,22 @@ def _peak_margin(search, scaled, nc, segments, ratio):
     weighted by the part's lines."""
     np = _np()
     total, acc = 0, 0.0
-    for g in sorted(segments, key=lambda g: -(g["to_ms"] - g["from_ms"]))[:1]:      # the main (longest) part
-        sel = (scaled[:, 0] >= g["from_ms"] * ratio) & (scaled[:, 0] < g["to_ms"] * ratio + 1)
-        lines = scaled[sel]
+    # v0.10.2 (SR1): uneven sections (neighbours < 1.5 s apart) count as one part, each section's lines moved by
+    # its own offset; alone, one short section of a file split into many gave a weak peak ("cannot tell")
+    groups = [[segments[0]]] if segments else []
+    for g in segments[1:]:
+        if abs(g["offset_ms"] - groups[-1][-1]["offset_ms"]) < NEAR_LAG_MS:
+            groups[-1].append(g)
+        else:
+            groups.append([g])
+    for grp in sorted(groups, key=lambda gr: -sum(g["to_ms"] - g["from_ms"] for g in gr))[:1]:   # the main part
+        g = max(grp, key=lambda g: g["to_ms"] - g["from_ms"])
+        parts = []
+        for h in grp:
+            sel = (scaled[:, 0] >= h["from_ms"] * ratio) & (scaled[:, 0] < h["to_ms"] * ratio + 1)
+            parts.append(scaled[sel] + (h["offset_ms"] - g["offset_ms"]))
+        lines = np.concatenate(parts) if parts else scaled[:0]
+        lines = lines[np.argsort(lines[:, 0])] if len(lines) else lines
         if len(lines) < 3:
             continue
         a = int(lines[0, 0] / COARSE_MS)

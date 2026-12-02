@@ -167,6 +167,8 @@ if not IS_FROZEN and str(Path(__file__).resolve().parent) not in sys.path:
 import srt_sync  # noqa: E402  (v0.10.0: the timing core for sync, pure functions)
 import srt_media  # noqa: E402  (v0.10.0: FFmpeg on demand, ffprobe, audio for sync to the video)
 import srt_i18n  # noqa: E402  (v0.10.1 · UI1: interface languages)
+import srt_quality  # noqa: E402  (v0.10.2 · RS1/QC/QS1: quality checks, pure functions)
+import srt_update  # noqa: E402  (v0.10.2 · AF3: download and install an update)
 from srt_i18n import t as t_, english, num, date_ui  # noqa: E402
 
 # v0.10.1 (LX1, as MediaClinic v0.20.2 LX2) — Linux start-up crash with colour emoji fonts.
@@ -518,7 +520,7 @@ def tab_dots(jobs: dict, log_unread, log_tab: int) -> dict:
 LOG_CAP = 20_000                          # v0.10.1 (LG1): lines kept in the Log tab (oldest dropped)
 DROP_POLL_MS = 150                        # v0.10.2 (DR1): how often waiting drops are opened (outside WM_DROPFILES)
 LOG_JOB_SOURCE = {"translate": "TRANSLATE", "sync": "SYNC", "tracks": "VIDEO", "ffmpeg": "FFMPEG", "names": "NAMES",
-                  "convert": "CONVERT"}
+                  "convert": "CONVERT", "shorten": "TRANSLATE"}
 _LOG_PREFIX_SOURCE = (("Repair", "FIX"), ("Source check", "FIX"), ("Backup written", "FILE"), ("Sync", "SYNC"),
                       ("Synced", "SYNC"), ("Check a folder", "SYNC"), ("FFmpeg", "FFMPEG"), ("Auto-detect names", "NAMES"),
                       ("Names", "NAMES"), ("Loaded", "FILE"), ("Detected", "FILE"), ("Repaired copy", "FIX"),
@@ -1053,7 +1055,7 @@ def render_subtitle(doc: SubDoc, blocks: list, output_format: str = "same") -> s
         b = by_ev.get(i)
         if b is not None:
             ev.text = "\\N".join(restore_rtl_lines(b))      # v0.10.1 (RT1)
-            if b.get("_repaired") or b.get("_synced") or doc.time_maps:
+            if b.get("_repaired") or b.get("_synced") or b.get("_qfixed") or doc.time_maps:
                 ev.start, ev.end = timestamp_ms(b["timestamp"])
         elif doc.time_maps:              # v0.10.0 (S1): comments, drawings and signs move with the sync
             ev.start, ev.end = max(0, doc.retime(ev.start)), max(0, doc.retime(ev.end))
@@ -1517,6 +1519,25 @@ def track_lang2(track: dict) -> str:
     return _LANG3.get(code, code[:2] if len(code) == 2 else "")
 
 
+def target_track(tracks: list, target_code: str):
+    """v0.10.2 (UX1): (track, exact) for a text track of the video in the target language, matched by the base
+    code (a pt-BR target also matches a track tagged only 'por'); exact = the tag names the same region. Forced
+    tracks are skipped; the track with the most lines wins. (None, False) when there is none."""
+    want = (target_code or "").split("-")[0].lower()
+    if not want:
+        return None, False
+    def base(t):               # 'por' (ISO 639-2) or a BCP 47 tag such as 'pt-BR'
+        code = (t.get("language") or "").replace("_", "-")
+        return track_lang2(t) or code.split("-")[0].lower()[:3] if "-" in code else track_lang2(t)
+    hits = [t for t in tracks or [] if t.get("text") and t.get("file") and not t.get("forced")
+            and base(t) == want]
+    if not hits:
+        return None, False
+    best = max(hits, key=lambda t: t.get("lines", 0))
+    tag = (best.get("language") or "").replace("_", "-").lower()
+    return best, "-" in (target_code or "") and tag == target_code.lower()
+
+
 def best_track(tracks: list, lang_code: str) -> int:
     """Position (in tracks) of the text track to preselect: the subtitle language first (not forced, not SDH, most
     lines), then the default track, then the first text track; -1 if there is none."""
@@ -1601,8 +1622,8 @@ def folder_report_text(reference: str, rows: list) -> str:
             L.append(t_('folder_report_text.p0_cannot_read_p1', p0=Path(r['file']).name, p1=r['text']))
             continue
         L.append(f"| {Path(r['file']).name} | {res.status_text()} | {srt_sync.fmt_offset(res.offset_ms)} | "
-                 f"{srt_sync.describe_ratio(res.ratio)} | {len(res.segments)} | {res.confidence:.2f} | "
-                 f"{res.overlap_before:.2f} → {res.overlap_after:.2f} |")
+                 f"{srt_sync.describe_ratio(res.ratio)} | {len(res.segments)} | {num(res.confidence, '.1%')} | "
+                 f"{num(res.overlap_before, '.1%')} → {num(res.overlap_after, '.1%')} |")
     L += ["", t_('folder_report_text.offset_the_shift_that_fixes_the')]
     return "\n".join(L) + "\n"
 
@@ -2111,7 +2132,7 @@ def visible_text(line: str) -> str:
     return _TAG_RE.sub("", line)
 
 
-def subtitle_stats(blocks: list) -> dict:
+def subtitle_stats(blocks: list, fast_cps: float = STATS_FAST_CPS) -> dict:
     """Plain counts for one subtitle (never changes the blocks). Reading speed is characters per second of the
     visible text (spaces count, line breaks do not); the full reading-speed check with profiles is RS1 (v0.10.2)."""
     out = {"blocks": len(blocks), "length_ms": 0, "words": 0, "avg_cps": 0.0, "too_fast": 0, "longest_line": 0,
@@ -2134,7 +2155,7 @@ def subtitle_stats(blocks: list) -> dict:
         if dur > 0 and text:
             chars_total += len(text)
             dur_total += dur
-            if len(text) * 1000 / dur > STATS_FAST_CPS:
+            if len(text) * 1000 / dur > fast_cps:
                 out["too_fast"] += 1
     if timed:
         out["length_ms"] = max(e for _, e in timed) - min(s for s, _ in timed)
@@ -2147,6 +2168,31 @@ def subtitle_stats(blocks: list) -> dict:
     if dur_total:
         out["avg_cps"] = round(chars_total * 1000 / dur_total, 1)
     return out
+
+
+def to_quality_blocks(blocks: list, lines_for=None) -> list:
+    """v0.10.2 (RS1): the app's blocks as srt_quality blocks {start, end, lines} (+ _resplit / _refused).
+    lines_for(i) gives other lines for block i (the translation), else the block's own text."""
+    out = []
+    for i, b in enumerate(blocks):
+        s, e = timestamp_ms(b.get("timestamp", ""))
+        lines = lines_for(i) if lines_for else None
+        d = {"start": s, "end": e, "lines": list(b.get("text_lines") or [] if lines is None else lines)}
+        for k in ("_resplit", "_refused"):
+            if b.get(k):
+                d[k] = True
+        out.append(d)
+    return out
+
+
+def reading_summary(rep, profile, source_rep=None) -> str:
+    """v0.10.2 (RS1): '37 blocks too fast to read (limit 17 cps); 21 already in the source'."""
+    n = sum(1 for f in rep.flags if f.kind == "too_fast")
+    lim = t_('rs1.limit_wpm', wpm=int(profile.wpm)) if profile.wpm else t_('rs1.limit_cps', cps=profile.cps)
+    s = t_('rs1.n_too_fast', n=n, limit=lim)
+    if source_rep is not None:
+        s += t_('rs1.already_in_source', n=sum(1 for f in source_rep.flags if f.kind == "too_fast"))
+    return s
 
 
 STAT_TILES = (   # key, label, tooltip — the AT A GLANCE tiles of the left column (LY1)
@@ -2249,6 +2295,12 @@ def parse_glossary(text: str) -> list:
             seen.add(term.lower())
             out.append(term)
     return out
+
+
+def notes_sidecar_path(srt_path: str) -> Path:
+    """v0.10.2 (RS6): Notes for the translator, next to the subtitle like the names file."""
+    p = Path(srt_path)
+    return p.with_name(strip_language_tag(p.stem) + ".notes.txt")
 
 
 def glossary_sidecar_path(srt_path: str) -> Path:
@@ -2618,7 +2670,7 @@ def price_source_text(catalog, price: dict) -> tuple:
 class CostLedger:
     """Paid API use for the subtitle that is loaded now. Cleared when another file is loaded."""
 
-    LABELS = {"translation": "run", "sample": "sample", "names": "names"}
+    LABELS = {"translation": "run", "sample": "sample", "names": "names", "shorten": "shorten"}
 
     def __init__(self):
         self.entries = []
@@ -2642,7 +2694,7 @@ class CostLedger:
     def breakdown(self) -> str:
         """'run $0.0171 + sample $0.0031 + names $0.0011' (counts shown when a kind repeats)."""
         parts = []
-        for kind in ("translation", "sample", "names"):
+        for kind in ("translation", "sample", "names", "shorten"):
             es = [e for e in self.entries if e["kind"] == kind]
             if not es:
                 continue
@@ -2788,7 +2840,7 @@ def estimate_cost(blocks: list, model_id: str, catalog: Catalog, *, api_key: str
                   ctx_blocks: list = None, glossary: list = None, batch_size: int = 25,
                   translate_cues: bool = True, target_code: str = "pt-BR",
                   src_label: str = "English", tgt_label: str = "Portuguese",
-                  exact: bool = False) -> dict:
+                  exact: bool = False, budget=None, notes: str = "", window: bool = True) -> dict:
     """
     Cost estimate. exact=True calls the free count_tokens endpoint for the
     input side (needs api_key); otherwise ~3.5 chars per token.
@@ -2798,9 +2850,12 @@ def estimate_cost(blocks: list, model_id: str, catalog: Catalog, *, api_key: str
     glossary = glossary or []
     ctx_blocks = ctx_blocks or []
     n_batches = max(1, -(-len(blocks) // max(1, batch_size)))
-    system = build_system_prompt(src_label, tgt_label, glossary)
-    all_prompt, items = build_batch_prompt(blocks, translate_cues)
+    system = build_system_prompt(src_label, tgt_label, glossary, notes)
+    all_prompt, items = build_batch_prompt(blocks, translate_cues, budget)
     n_lines = sum(len(needs) for _, needs, _, _ in items)
+    if window and items:       # v0.10.2 (RS6): ≈ 8 context lines + the label line per batch
+        avg = sum(len(" ".join(context_lines(blocks, i, i + 1, translate_cues))) for i, _, _, _ in items) / len(items)
+        all_prompt += "x" * int(n_batches * ((CONTEXT_BEFORE + CONTEXT_AFTER) * (avg + 1) + 160))
     ctx_script = "\n".join(l for b in ctx_blocks for l in b["text_lines"] if l.strip())
 
     method = "approx"
@@ -2850,14 +2905,17 @@ Rules:
 4. Do NOT translate or transliterate proper names of people, schools, universities, companies, institutions, brands and titles of works: keep them exactly as written. Countries, cities and nationalities use their normal {tgt} form.{glossary}
 5. Natural, idiomatic {tgt}; preserve tone, register, humour, slang and profanity level. Keep numbers, dates and currency as written.
 6. If a block is already in {tgt} or is a name/number only, return it unchanged.
+7. Subtitles are condensed, not transcripts. A label may carry the block's time on screen and a character budget, e.g. [k07] (2.1 s, max 36 chars): keep all lines of that block together within the budget (spaces count). When a block's budget is tight, say the same thing in fewer words; never drop a name used to address someone, a negation, a number or the point of a joke.
+8. Idioms, proverbs, wordplay and culture-specific references: use the natural {tgt} equivalent; if there is none, translate the meaning, never the literal words.
+9. Lines marked as context only are there to help you understand the scene: never translate them and never return them.
 
 Input: labelled blocks like
-[k07]
+[k07] (2.1 s, max 36 chars)
 line one
 line two
 
 Output: JSON only, of the form {{"blocks":[{{"k":"k07","lines":["…","…"]}}]}} with one entry per input block. Copy each label exactly as given (labels are not sequential and must never be invented or renumbered) and keep the line count of that block.
-"""
+{notes}"""
 
 _OUTPUT_SCHEMA = {
     "type": "object",
@@ -2890,11 +2948,43 @@ CONTEXT_MARGIN_MS = 8000
 CONTEXT_MAX_LINES = 150
 
 
-def build_system_prompt(src_label: str, tgt_label: str, glossary: list) -> str:
+NOTES_MAX = 500                # v0.10.2 (RS6): Notes for the translator, per file
+CONTEXT_BEFORE = 5             # v0.10.2 (RS6, decision 32): source blocks sent before each batch (NG: 4–10)
+CONTEXT_AFTER = 3              # and after it (SRT Studio's own addition)
+
+
+def build_system_prompt(src_label: str, tgt_label: str, glossary: list, notes: str = "") -> str:
     g = ""
     if glossary:
         g = "\n   Preserve exactly these terms: " + "; ".join(glossary)
-    return _SYSTEM_PROMPT.format(src=src_label, tgt=tgt_label, glossary=g)
+    n = ""
+    notes = (notes or "").strip()[:NOTES_MAX]
+    if notes:                  # v0.10.2 (RS6): in the system prompt, so it is cached with it
+        n = "\nNotes from the user about this film (setting, style, register); follow them:\n" + notes + "\n"
+    return _SYSTEM_PROMPT.format(src=src_label, tgt=tgt_label, glossary=g, notes=n)
+
+
+def char_budget(block: dict, profile) -> tuple:
+    """v0.10.2 (RS2): (seconds on screen, character budget) of a block = duration × the profile's characters per
+    second, capped by lines × characters per line. (0, 0) when the block has no usable time."""
+    s, e = timestamp_ms(block.get("timestamp", ""))
+    if e <= s or profile is None:
+        return 0, 0
+    sec = (e - s) / 1000
+    return sec, int(min(sec * profile.cps, profile.max_lines * profile.max_chars))
+
+
+def context_lines(blocks: list, lo: int, hi: int, translate_cues: bool = True, skip=()) -> list:
+    """v0.10.2 (RS6): one line per source block in blocks[lo:hi] (lines joined, tags out); blocks with nothing to
+    translate and blocks kept in the original after a refusal (RF1, `skip`) are never used as context."""
+    out = []
+    for i in range(max(0, lo), min(len(blocks), hi)):
+        if i in skip or blocks[i].get("_refused"):
+            continue
+        parts = [visible_text(ln).strip() for ln in blocks[i]["text_lines"] if not is_passthrough(ln, translate_cues)]
+        if any(parts):
+            out.append(" ".join(p for p in parts if p))
+    return out
 
 
 _KEY_ALPHA = "abcdefghjkmnpqrstuvwxyz"   # no i / l / o
@@ -2909,10 +2999,11 @@ def block_key(n: int) -> str:
     return f"{_KEY_ALPHA[n % len(_KEY_ALPHA)]}{(n * 37 + 41) % 100:02d}"
 
 
-def build_batch_prompt(blocks: list, translate_cues: bool) -> tuple:
+def build_batch_prompt(blocks: list, translate_cues: bool, budget=None) -> tuple:
     """
     Returns (prompt_text, items). items = [(block_index, needs, tags_per_line, key)]
     where needs lists the line indexes sent for translation.
+    v0.10.2 (RS2): with a quality profile (`budget`) each label carries the time and the character budget.
     """
     parts, items = [], []
     for i, block in enumerate(blocks):
@@ -2926,7 +3017,9 @@ def build_batch_prompt(blocks: list, translate_cues: bool) -> tuple:
             tags[j] = t
         key = block_key(len(items) + 1)
         items.append((i, needs, tags, key))
-        parts.append(f"[{key}]\n" + "\n".join(protected))
+        sec, cap = char_budget(block, budget)
+        label = f"[{key}] ({sec:.1f} s, max {cap} chars)" if cap else f"[{key}]"
+        parts.append(label + "\n" + "\n".join(protected))
     return "\n\n".join(parts), items
 
 
@@ -3017,7 +3110,7 @@ REFUSAL_MAX_DEPTH = 6      # v0.10.1 (RF1): 60 blocks → 6 halvings reach one b
 def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
                            model_info: dict, glossary: list, ctx_text: str,
                            translate_cues: bool, usage: UsageTotals, depth: int = 0,
-                           _resent: bool = False) -> list:
+                           _resent: bool = False, opts: dict = None) -> list:
     """
     Translate one batch. Returns new block dicts (same order). Lines that
     could not be translated keep the source text and are flagged with
@@ -3025,18 +3118,32 @@ def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
     v0.10.1 (RF1): a refusal never leaves this function as an error the caller retries. The batch is resent once,
     then split in halves down to the refused block; that block is tried once without the context text and, if
     still refused, kept in the original language and flagged block["_refused"] = True.
+    v0.10.2: opts = {"budget": quality profile (RS2), "notes": Notes for the translator (RS6),
+    "window": (lines before, lines after) context only (RS6)}. Every resend after a bad reply goes without the
+    window (decision 32).
     """
+    opts = dict(opts or {})
     results = [{**b, "text_lines": b["text_lines"][:]} for b in blocks]
-    prompt, items = build_batch_prompt(blocks, translate_cues)
+    prompt, items = build_batch_prompt(blocks, translate_cues, opts.get("budget"))
     if not items:
         return results
 
-    system = build_system_prompt(src_label, tgt_label, glossary)
+    system = build_system_prompt(src_label, tgt_label, glossary, opts.get("notes", ""))
     user = ""
     if ctx_text:
         user += ("REFERENCE (same scene in another language; use only to understand "
                  "meaning, names and context; never copy it):\n---\n" + ctx_text + "\n---\n\n")
-    user += "SUBTITLES:\n\n" + prompt
+    before, after = opts.get("window") or ((), ())
+    if before or after:
+        user += "CONTEXT ONLY (source lines around this batch: do not translate them, they are not in the output):\n"
+        if before:
+            user += "Before this batch:\n" + "\n".join(before) + "\n"
+        if after:
+            user += "After this batch:\n" + "\n".join(after) + "\n"
+        user += "\n"
+    user += (f"CURRENT INPUT: return exactly {len(items)} blocks, keys {items[0][3]} to {items[-1][3]}.\n"
+             "SUBTITLES:\n\n" + prompt)
+    bare = {**opts, "window": None}                                 # resends never carry the context window
 
     max_out = min(int(model_info.get("max_tokens") or 16000), 16000)
     resp = client.messages.create(
@@ -3050,7 +3157,7 @@ def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
 
     if resp.stop_reason == "refusal":
         again = dict(client=client, src_label=src_label, tgt_label=tgt_label, model_info=model_info,
-                     glossary=glossary, translate_cues=translate_cues, usage=usage, _resent=True)
+                     glossary=glossary, translate_cues=translate_cues, usage=usage, _resent=True, opts=bare)
         if not _resent:                                              # 1. the same text, once more
             return claude_translate_batch(blocks=blocks, ctx_text=ctx_text, depth=depth, **again)
         if len(blocks) > 1:                                          # 2. halves, down to the refused block
@@ -3067,9 +3174,9 @@ def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
         if len(blocks) > 1 and depth < REFUSAL_MAX_DEPTH:
             mid = len(blocks) // 2
             left  = claude_translate_batch(client, blocks[:mid], src_label, tgt_label, model_info,
-                                           glossary, ctx_text, translate_cues, usage, depth + 1)
+                                           glossary, ctx_text, translate_cues, usage, depth + 1, opts=bare)
             right = claude_translate_batch(client, blocks[mid:], src_label, tgt_label, model_info,
-                                           glossary, ctx_text, translate_cues, usage, depth + 1)
+                                           glossary, ctx_text, translate_cues, usage, depth + 1, opts=bare)
             return left + right
         raise RuntimeError("output cut off (max_tokens) even for a single block")
 
@@ -3085,11 +3192,83 @@ def claude_translate_batch(client, blocks: list, src_label: str, tgt_label: str,
             continue
         if len(got) != len(needs):
             got = rewrap(got, len(needs))
+            results[idx]["_resplit"] = True              # v0.10.2 (QC10): the app re-split the lines
         for k, j in enumerate(needs):
             results[idx]["text_lines"][j] = restore_tags(got[k].replace("{Q}", '"').strip(), tags[j])
     if missing and missing > len(items) // 2:
         raise RuntimeError(f"model returned {len(items) - missing}/{len(items)} blocks")
     return results
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# SHORTEN WITH AI  (v0.10.2 · RS4)  —  only the blocks still too fast, one request per block, BBC editing rules
+# ═══════════════════════════════════════════════════════════════════════
+
+_SHORTEN_SYSTEM = """You edit {tgt} subtitles that are too fast to read. Shorten the translation of ONE block so it fits its character budget (all lines together, spaces count), following the BBC Subtitle Guidelines on editing:
+1. Prefer verbatim: edit only what is needed to fit the budget.
+2. Keep the speaker's first and last words.
+3. Keep names used to address people.
+4. Edit evenly: take a little from each sentence rather than dropping a whole sentence.
+5. Preserve register, era and dialect; don't simplify the vocabulary.
+6. Keep punchlines and catchphrases.
+7. Never change the meaning, never drop a negation or a number.
+8. Return exactly the same number of lines as the current translation. Keep placeholders like {{T1}} and {{Q}} where they belong. Do NOT translate or change proper names.{glossary}
+The source and the neighbouring lines are context only: never return them.
+Output: JSON only, of the form {{"blocks":[{{"k":"k07","lines":["…"]}}]}} with the one block.{notes}"""
+
+
+def build_shorten_request(item: dict, src_label: str, tgt_label: str, glossary: list, notes: str = "") -> tuple:
+    """(system, user) for one block. item: {key, src_lines, lines, sec, cap, before, after}."""
+    g = ("\n   Preserve exactly these terms: " + "; ".join(glossary)) if glossary else ""
+    n = ""
+    notes = (notes or "").strip()[:NOTES_MAX]
+    if notes:
+        n = "\nNotes from the user about this film (setting, style, register); follow them:\n" + notes + "\n"
+    system = _SHORTEN_SYSTEM.format(tgt=tgt_label, glossary=g, notes=n)
+    protected = []
+    for ln in item["lines"]:
+        core, _tags = protect_tags(ln)
+        protected.append(core.replace('"', "{Q}"))
+    user = ""
+    if item.get("before") or item.get("after"):
+        user += "CONTEXT ONLY (neighbouring translated lines; do not change or return them):\n"
+        if item.get("before"):
+            user += "Before:\n" + "\n".join(item["before"]) + "\n"
+        if item.get("after"):
+            user += "After:\n" + "\n".join(item["after"]) + "\n"
+        user += "\n"
+    user += f"SOURCE ({src_label}): " + " / ".join(visible_text(x).strip() for x in item["src_lines"] if x.strip()) + "\n\n"
+    user += (f"CURRENT INPUT: shorten this {tgt_label} block to at most {item['cap']} characters "
+             f"({item['sec']:.1f} s on screen, {len(protected)} lines).\nSUBTITLES:\n\n"
+             f"[{item['key']}] ({item['sec']:.1f} s, max {item['cap']} chars)\n" + "\n".join(protected))
+    return system, user
+
+
+def claude_shorten_block(client, item: dict, src_label: str, tgt_label: str, model_info: dict, glossary: list,
+                         usage: "UsageTotals", notes: str = "") -> dict:
+    """One block → {"lines": [...]} or {"declined": True} (RF1 rule, no split) or {"error": text}."""
+    system, user = build_shorten_request(item, src_label, tgt_label, glossary, notes)
+    resp = client.messages.create(
+        model=model_info["id"], max_tokens=min(int(model_info.get("max_tokens") or 4000), 4000),
+        system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+        messages=[{"role": "user", "content": user}], **_request_options(model_info))
+    usage.add(resp.usage)
+    if resp.stop_reason == "refusal":
+        return {"declined": True}
+    text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+    got = _parse_json_blocks(text).get(item["key"])
+    if not got or not any(g.strip() for g in got):
+        return {"error": t_('rs4.err_no_reply')}
+    n = len(item["lines"])
+    if len(got) != n:
+        got = rewrap(got, n)
+    tags = [protect_tags(ln)[1] for ln in item["lines"]]
+    lines = [restore_tags(got[k].replace("{Q}", '"').strip(), tags[k]) for k in range(n)]
+    lost = [g for g in glossary if g.lower() in " ".join(item["lines"]).lower()
+            and g.lower() not in " ".join(lines).lower()]
+    if lost:
+        return {"error": t_('rs4.err_name_lost', names=", ".join(lost))}
+    return {"lines": lines}
 
 
 def extract_names(client, blocks: list, model_info: dict, src_label: str) -> tuple:
@@ -3212,12 +3391,20 @@ def qc_block(src: dict, out: dict, glossary: list, translate_cues: bool) -> list
     return issues
 
 
-def qc_report(source_blocks: list, out_blocks: list, glossary: list, translate_cues: bool) -> list:
-    """[(index, kind, detail)] for every block with a problem."""
+def qc_report(source_blocks: list, out_blocks: list, glossary: list, translate_cues: bool,
+              target_code: str = "") -> list:
+    """[(index, kind, detail)] for every block with a problem.
+    v0.10.2: QC9 wrong alphabet (with a target language; RF1 blocks skipped) and QC10 re-split reply."""
     report = []
     for i, (s, o) in enumerate(zip(source_blocks, out_blocks)):
         for kind, detail in qc_block(s, o, glossary, translate_cues):
             report.append((i, kind, detail))
+        if target_code and not o.get("_refused"):
+            w = srt_quality.wrong_script(o["text_lines"], target_code, glossary)
+            if w:
+                report.append((i, "wrong_script", t_('quality.d.script', script=w)))
+        if o.get("_resplit"):
+            report.append((i, "resplit", t_('quality.d.resplit')))
     return report
 
 
@@ -3611,6 +3798,230 @@ def app_version_info(tk_patchlevel: str = "") -> str:
                                   f"Tk {tk_patchlevel}" if tk_patchlevel else "") if p)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# ERROR LOG, DIAGNOSTICS AND RUN LOGS  (v0.10.2 · AF4 / X4, decision 32 and Q14)
+# ═══════════════════════════════════════════════════════════════════════
+# Plain file writes with our own rotation: logging.handlers is not used (it pulls pywin32 into a frozen build).
+ENV_LOGS = "SRT_STUDIO_LOGS_DIR"          # tests and tools: another logs folder (never the user's)
+APP_LOG_MAX = 1_000_000                   # app.log rotates at about 1 MB, keeping app.log.1 … app.log.3
+APP_LOG_KEEP = 3
+RUN_LOGS_KEEP = 200                       # the newest 200 run logs are kept
+_log_lock = threading.Lock()
+
+
+def logs_dir() -> Path:
+    env = os.environ.get(ENV_LOGS, "").strip()
+    return Path(env) if env else Path.home() / ".srt_studio" / "logs"
+
+
+def write_app_log(text: str, level: str = "ERROR") -> Path:
+    """Append to logs/app.log (rotated). Never raises: logging must not break the app."""
+    path = logs_dir() / "app.log"
+    try:
+        with _log_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > APP_LOG_MAX:
+                for k in range(APP_LOG_KEEP, 0, -1):
+                    src = path if k == 1 else path.with_name(f"app.log.{k - 1}")
+                    dst = path.with_name(f"app.log.{k}")
+                    if src.exists():
+                        if dst.exists():
+                            dst.unlink()
+                        src.rename(dst)
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{stamp} {level} {threading.current_thread().name} {scrub_secrets(text).rstrip()}\n")
+    except OSError:
+        pass
+    return path
+
+
+def log_exception(where: str, exc_type, exc, tb) -> None:
+    import traceback
+    write_app_log(f"{where}: " + "".join(traceback.format_exception(exc_type, exc, tb)))
+
+
+def install_error_hooks() -> None:
+    """Unhandled exceptions of the main thread and of worker threads go to app.log (also in the windowed exe)."""
+    old_sys, old_thr = sys.excepthook, threading.excepthook
+
+    def sys_hook(t, e, tb):
+        log_exception("unhandled", t, e, tb)
+        try:
+            old_sys(t, e, tb)
+        except Exception:
+            pass
+
+    def thr_hook(args):
+        log_exception(f"thread {getattr(args.thread, 'name', '?')}", args.exc_type, args.exc_value, args.exc_traceback)
+        try:
+            old_thr(args)
+        except Exception:
+            pass
+    sys.excepthook = sys_hook
+    threading.excepthook = thr_hook
+
+
+def last_log_lines(n: int = 20) -> list:
+    path = logs_dir() / "app.log"
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def diagnostics_text(version_line: str, paths: dict, secrets=()) -> str:
+    """About → Copy diagnostics: version, exe / source, Windows, Python, Tk, the paths and the last 20 log lines,
+    with every API key masked (the known keys too, whatever their shape)."""
+    import platform
+    lines = [version_line, f"Platform: {platform.platform()}", f"Python: {sys.version.split()[0]} ({sys.executable})"]
+    lines += [f"{k}: {v}" for k, v in paths.items()]
+    tail = last_log_lines(20)
+    lines.append(t_('af4.diag_last_lines', n=len(tail)))
+    lines += tail or ["-"]
+    text = "\n".join(lines)
+    for s in secrets:
+        s = (s or "").strip()
+        if len(s) >= 8:
+            text = text.replace(s, s[:7] + "…")
+    return scrub_secrets(text)
+
+
+class RunLog:
+    """One translation or sync run, written line by line as it goes (a failed run still leaves its log). Settings,
+    each batch's result and retries, refusals, QC counts, cost and how the run ended. Never subtitle text, never a
+    key: callers pass counts, names of settings and short error kinds only (and scrub_secrets runs on every line)."""
+
+    def __init__(self, kind: str, source_name: str):
+        d = logs_dir() / "runs"
+        stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", Path(source_name or "subtitle").stem)[:80]
+        self.path = d / f"{stamp} {kind} {safe}.log"
+        k = 2
+        while self.path.exists():                      # two runs in the same second: never one file
+            self.path = d / f"{stamp} {kind} {safe} ({k}).log"
+            k += 1
+        self.lock = threading.Lock()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            prune_run_logs(d)
+        except OSError:
+            self.path = None
+
+    def event(self, name: str, **fields):
+        if self.path is None:
+            return
+        parts = " ".join(f"{k}={v}" for k, v in fields.items() if v is not None and v != "")
+        line = f"{datetime.now().strftime('%H:%M:%S')} {name} {parts}".rstrip()
+        try:
+            with self.lock, open(self.path, "a", encoding="utf-8") as f:
+                f.write(scrub_secrets(line) + "\n")
+        except OSError:
+            pass
+
+    def copy_next_to(self, output_path: str):
+        """Q14: the optional copy `<output name>.log` next to the saved file."""
+        if self.path is None or not output_path:
+            return None
+        try:
+            dst = Path(output_path).with_suffix(Path(output_path).suffix + ".log")
+            dst.write_bytes(self.path.read_bytes())
+            return dst
+        except OSError:
+            return None
+
+
+def prune_run_logs(folder: Path, keep: int = RUN_LOGS_KEEP):
+    logs = sorted(folder.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in logs[keep:]:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# SINGLE INSTANCE  (v0.10.2 · AF5 / X5, after AF2)
+# ═══════════════════════════════════════════════════════════════════════
+# A named mutex keyed to the settings file (the profile): a test or a harness run with another home never meets the
+# user's window. A second start writes the files it was given into the first one's inbox, brings that window
+# forward and exits. MD Converter's SingleInstance, with an inbox for the file argument.
+INBOX_POLL_MS = 500
+
+
+def instance_key(config_path) -> str:
+    import hashlib
+    return hashlib.sha1(os.path.normcase(os.path.abspath(str(config_path))).encode("utf-8")).hexdigest()[:12]
+
+
+def instance_folder(config_path=None) -> Path:
+    cp = Path(config_path or CONFIG_PATH)
+    return cp.parent / ".srt_studio" / "instance" / instance_key(cp)
+
+
+class SingleInstance:
+    def __init__(self, config_path=None):
+        self.name = "Local\\SRTStudio.SingleInstance." + instance_key(config_path or CONFIG_PATH)
+        self.handle = None
+        self.already = False
+        if os.name == "nt":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            self.handle = k32.CreateMutexW(None, False, self.name)
+            self.already = k32.GetLastError() == 183             # ERROR_ALREADY_EXISTS
+
+    def release(self):
+        if os.name == "nt" and self.handle:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+            self.handle = None
+
+
+def post_to_inbox(folder: Path, paths: list) -> Path:
+    """The second start's request: the files to open (may be empty: then only 'come forward')."""
+    inbox = Path(folder) / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    f = inbox / f"{time.time_ns()}-{os.getpid()}.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"paths": [str(p) for p in paths]}), encoding="utf-8")
+    os.replace(tmp, f)
+    return f
+
+
+def take_inbox(folder: Path) -> list:
+    """Read and remove every waiting request (oldest first). Returns the list of paths asked for."""
+    out = []
+    inbox = Path(folder) / "inbox"
+    for f in sorted(inbox.glob("*.json")) if inbox.is_dir() else []:
+        try:
+            out += [p for p in json.loads(f.read_text(encoding="utf-8")).get("paths", []) if isinstance(p, str)]
+        except (OSError, ValueError):
+            pass
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return out
+
+
+def bring_window_forward(folder: Path) -> bool:
+    """Restore and raise the first instance's window (its handle is in window.json)."""
+    if os.name != "nt":
+        return False
+    try:
+        hwnd = int(json.loads((Path(folder) / "window.json").read_text(encoding="utf-8"))["hwnd"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    import ctypes
+    user32 = ctypes.windll.user32
+    if not user32.IsWindow(hwnd):
+        return False
+    user32.ShowWindow(hwnd, 9)                                    # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -3686,6 +4097,13 @@ class App(tk.Tk):
                                            UI_LANGUAGE_SETTINGS else "auto")                # v0.10.1 (UI1)
         self.check_updates  = tk.BooleanVar(value=cfg.get("check_updates", False))          # v0.9.1 (X11)
         self.sync_check_on_load = tk.BooleanVar(value=cfg.get("sync_check_on_load", True))  # v0.10.0 (S2)
+        rl = cfg.get("run_log") if isinstance(cfg.get("run_log"), dict) else {}             # v0.10.2 (AF4, Q10 7)
+        self.run_log_on = tk.BooleanVar(value=rl.get("enabled", True))
+        self.run_log_copy = tk.BooleanVar(value=rl.get("copy_next_to_output", False))
+        qcfg = cfg.get("quality") if isinstance(cfg.get("quality"), dict) else {}           # v0.10.2 (RS1)
+        self.quality_profile = tk.StringVar(value=qcfg.get("profile") if qcfg.get("profile") in
+                                            srt_quality.QUALITY_SOURCES else "streaming")
+        self._quality_custom = dict(qcfg.get("custom") or {}) if isinstance(qcfg.get("custom"), dict) else {}
         self._ffmpeg_path   = cfg.get("ffmpeg_path", "")                                     # v0.10.0 (S3)
         self._last_update_check = cfg.get("last_update_check", "")
         self._skipped_version   = cfg.get("skipped_version", "")
@@ -3710,7 +4128,8 @@ class App(tk.Tk):
 
         self.claude_model.trace_add("write", lambda *_: self._refresh_cost())
         self.target_lang.trace_add("write", lambda *_: (self._update_output_line(), self._refresh_cost(),
-                                                         self._update_table_headings()))
+                                                         self._update_table_headings(),
+                                                         self._update_target_track_note()))
         self.source_lang.trace_add("write", lambda *_: self._update_table_headings())
         for v in (self.translate_cues, self.batch_size):
             v.trace_add("write", lambda *_: (self._update_options_summary(), self._refresh_cost()))
@@ -3827,6 +4246,10 @@ class App(tk.Tk):
             "ui_language":       self.ui_language.get(),                                   # v0.10.1 (UI1)
             "check_updates":     self.check_updates.get(),
             "sync_check_on_load": self.sync_check_on_load.get(),
+            "run_log":           {"enabled": self.run_log_on.get(),                            # v0.10.2 (AF4)
+                                  "copy_next_to_output": self.run_log_copy.get()},
+            "quality":           {"profile": self.quality_profile.get(),                       # v0.10.2 (RS1)
+                                  "custom": dict(self._quality_custom)},
             "ffmpeg_path":       self._ffmpeg_path,
             "last_update_check": self._last_update_check,
             "skipped_version":   self._skipped_version,
@@ -3835,8 +4258,74 @@ class App(tk.Tk):
                                   "tab": self._current_tab_name(), "layout": LAYOUT_ID},
         }
 
+    # SINGLE INSTANCE (v0.10.2 · AF5) ─────────────────────────────────────────────────────────
+    def _attach_instance(self, si, folder: Path):
+        """Called by main() (and the harness): keep the mutex, publish the window handle, read the inbox."""
+        self._instance, self._instance_dir = si, Path(folder)
+        try:
+            self._instance_dir.mkdir(parents=True, exist_ok=True)
+            hwnd = hwnd_of(self.winfo_id())                        # the top-level frame (as FileDrop)
+            (self._instance_dir / "window.json").write_text(json.dumps({"hwnd": int(hwnd), "pid": os.getpid()}),
+                                                            encoding="utf-8")
+        except OSError:
+            pass
+        self._inbox_timer = self.after(INBOX_POLL_MS, self._poll_inbox)
+
+    def _poll_inbox(self):
+        self._inbox_timer = None
+        d = getattr(self, "_instance_dir", None)
+        if d is None:
+            return
+        paths = take_inbox(d)
+        if paths:
+            self._log(t_('af5.second_start', n=len(paths)), "info")
+            self._open_paths(paths)
+        self._inbox_timer = self.after(INBOX_POLL_MS, self._poll_inbox)
+
+    def _open_paths(self, paths: list):
+        """A file passed on the command line or by a second start: a subtitle or a video, like a drop."""
+        try:
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+        files = [p for p in paths if p and Path(p).is_file()]
+        if files and not self.is_translating:
+            self._load_source_file(files[0])
+
+    def _release_instance(self):
+        """Before another copy may start (close, Restart now, an update's "Start it now?"): stop the inbox timer,
+        remove window.json and release the mutex."""
+        t = getattr(self, "_inbox_timer", None)
+        if t:
+            try:
+                self.tk.call("after", "cancel", t)                    # CLAUDE.md 4: cancel in Tcl
+            except tk.TclError:
+                pass
+            self._inbox_timer = None
+        d = getattr(self, "_instance_dir", None)
+        if d is not None:
+            try:
+                (d / "window.json").unlink()
+            except OSError:
+                pass
+        si = getattr(self, "_instance", None)
+        if si is not None:
+            si.release()
+            self._instance = None
+
+    def report_callback_exception(self, exc, val, tb):
+        """v0.10.2 (AF4): an exception in a Tk callback is written to logs/app.log and shown in the Log."""
+        log_exception("Tk callback", exc, val, tb)
+        try:
+            self._log(t_('af4.callback_error', e=f"{exc.__name__}: {val}"), "error")
+        except Exception:
+            pass
+
     def _on_close(self):
         save_config(self._settings_snapshot())
+        self._release_instance()                 # v0.10.2 (AF5): before any restart or update starts a new copy
         if getattr(self, "_drop_after", None):   # v0.10.2 (DR1): the drop timer, cancelled in Tcl before release()
             try:
                 self.tk.call("after", "cancel", self._drop_after)
@@ -4001,6 +4490,9 @@ class App(tk.Tk):
         fv = self._flat_btn(bar, t_('toolbar.sub_from_video'), self._from_video, padx=12, pady=3, bg=C["bg_card"])
         fv.pack(side="left", padx=(6, 0))
         Tooltip(fv, t_('toolbar.take_a_subtitle_that_is_inside'))
+        qb = self._flat_btn(bar, t_('quality.check_quality'), self._show_quality, padx=12, pady=3, bg=C["bg_card"])
+        qb.pack(side="left", padx=(6, 0))                    # v0.10.2 (Q10 point 3: toolbar + Fix tab link)
+        Tooltip(qb, t_('quality.check_quality_tip'))
         # v0.9.1 (X5): Help ▾ menu (Help, engines, updates, About), like Recent ▾
         help_btn = tk.Menubutton(bar, text=t_('toolbar.help'), font=FONTS["small"], bg=C["bg_card"], fg=C["text"],
                                  activebackground=C["border"], activeforeground=C["text_bright"],
@@ -4010,6 +4502,7 @@ class App(tk.Tk):
         hm.add_command(label=t_('toolbar.help_2'), accelerator="F1", command=self._show_help)
         hm.add_command(label=t_('toolbar.translation_engines'), command=self._show_engine_help)
         hm.add_command(label=t_('toolbar.check_for_updates'), command=lambda: self._check_for_updates(manual=True))
+        hm.add_command(label=t_('af4.open_logs_folder'), command=self._open_logs_folder)        # v0.10.2 (AF4)
         hm.add_separator()
         hm.add_command(label=t_('toolbar.about_app_name', APP_NAME=APP_NAME), command=self._show_about)
         help_btn.configure(menu=hm)
@@ -4084,11 +4577,13 @@ class App(tk.Tk):
         grid.columnconfigure(0, weight=1, uniform="tile")
         grid.columnconfigure(1, weight=1, uniform="tile")
         self._stat_tiles = {}
+        self._stat_tile_labels = {}
         for i, (key, label, tip) in enumerate(STAT_TILES):
             tile = tk.Frame(grid, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
             tile.grid(row=i // 2, column=i % 2, sticky="nsew", padx=(0, 3) if i % 2 == 0 else (3, 0), pady=3)
-            tk.Label(tile, text=label, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"], anchor="w").pack(
-                fill="x", padx=8, pady=(4, 0))
+            tl = tk.Label(tile, text=label, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"], anchor="w")
+            tl.pack(fill="x", padx=8, pady=(4, 0))
+            self._stat_tile_labels[key] = tl
             v = tk.Label(tile, text="—", font=FONTS["mono"], fg=C["text"], bg=C["bg_input"], anchor="w")
             v.pack(fill="x", padx=8, pady=(0, 4))
             self._stat_tiles[key] = v
@@ -4192,7 +4687,11 @@ class App(tk.Tk):
         """Fill the AT A GLANCE tiles from the loaded blocks (v0.10.1 · LY1)."""
         if not getattr(self, "_stat_tiles", None):
             return
-        s = subtitle_stats(self.source_blocks)
+        prof = self._qprofile(self._detected_code or self.source_lang.get())     # v0.10.2: the profile's limit
+        s = subtitle_stats(self.source_blocks, prof.cps)
+        lbl = self._stat_tile_labels.get("too_fast")
+        if lbl is not None:
+            lbl.configure(text=t_('rs1.too_fast_tile', cps=prof.cps))
         for key, text in stats_display(s).items():
             lbl = self._stat_tiles.get(key)
             if lbl is not None:
@@ -4249,6 +4748,15 @@ class App(tk.Tk):
         Tooltip(swap, t_('translate_panel.swap_source_and_target_language'))
         Tooltip(self._src_combo, t_('translate_panel.language_of_the_subtitle_detected_from'))
         Tooltip(self._tgt_combo, t_('translate_panel.language_to_translate_into_remembered_between'))
+        # v0.10.2 (UX1, decision 32): "this video already has a … subtitle track" — never blocks Start
+        self._ttrack_note = tk.Frame(card, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
+        self._ttrack_lbl = tk.Label(self._ttrack_note, text="", font=FONTS["tiny"], fg=C["text"], bg=C["bg_input"],
+                                    anchor="w", justify="left", wraplength=self.px(260))
+        self._ttrack_lbl.pack(fill="x", padx=8, pady=(5, 2))
+        r = tk.Frame(self._ttrack_note, bg=C["bg_input"])
+        r.pack(fill="x", padx=8, pady=(0, 5))
+        self._link(r, t_('ux1.use_that_track'), self._use_target_track, bg=C["bg_input"]).pack(side="left")
+        self._link(r, t_('ux1.translate_anyway'), self._translate_anyway, bg=C["bg_input"]).pack(side="left", padx=(14, 0))
 
         # ENGINE
         card = tk.Frame(col, bg=C["bg_card"])
@@ -4301,7 +4809,12 @@ class App(tk.Tk):
         # NAMES (v0.10.1 · LY1: a line here and the list window replace the Names tab)
         card = tk.Frame(col, bg=C["bg_card"])
         card.pack(fill="x", pady=(gap, 0), anchor="n")
-        self._heading(card, t_('translate_panel.names'), lambda fr: self._link(fr, t_('translate_panel.edit_list'), self._show_names_window)).pack(
+        def names_links(fr):                     # v0.10.2: Notes… here too (the inline box can be below the fold)
+            box = tk.Frame(fr, bg=C["bg_card"])
+            self._link(box, t_('notes.open_link'), self._show_notes_window).pack(side="right", padx=(10, 0))
+            self._link(box, t_('translate_panel.edit_list'), self._show_names_window).pack(side="right")
+            return box
+        self._heading(card, t_('translate_panel.names'), names_links).pack(
             fill="x", pady=(0, 4))
         r = tk.Frame(card, bg=C["bg_card"])
         r.pack(fill="x")
@@ -4311,6 +4824,133 @@ class App(tk.Tk):
         self._detect_link.pack(side="right")
         Tooltip(self._detect_link, t_('translate_panel.ask_the_cheapest_claude_model_to'))
         Tooltip(self._names_line, t_('translate_panel.names_that_are_never_translated_people'))
+
+        # NOTES FOR THE TRANSLATOR (v0.10.2 · RS6, approved mock-up 4: up to 500 characters, per file)
+        card = tk.Frame(col, bg=C["bg_card"])
+        card.pack(fill="x", pady=(gap, 0), anchor="n")
+        self._heading(card, t_('notes.heading'), lambda fr: self._link(fr, t_('notes.save'), self._save_notes_sidecar)).pack(
+            fill="x", pady=(0, 4))
+        self._notes_box = tk.Text(card, height=3, wrap="word", font=FONTS["small"], bg=C["bg_input"], fg=C["text"],
+                                  insertbackground=C["text"], relief="flat", highlightbackground=C["border"],
+                                  highlightthickness=1, padx=6, pady=4, undo=True)
+        self._notes_box.pack(fill="x")
+        r = tk.Frame(card, bg=C["bg_card"])
+        r.pack(fill="x", pady=(2, 0))
+        self._notes_hint = tk.Label(r, text=t_('notes.hint'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"],
+                                    anchor="w")
+        self._notes_hint.pack(side="left", fill="x", expand=True)
+        self._notes_count = tk.Label(r, text=f"0 / {NOTES_MAX}", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"])
+        self._notes_count.pack(side="right")
+        Tooltip(self._notes_box, t_('notes.tip'))
+        self._notes_box.bind("<KeyRelease>", lambda e: self._notes_changed(), add="+")
+        self._notes_box.bind("<<Paste>>", lambda e: self.after_idle(self._notes_changed), add="+")
+        self._notes_box.bind("<FocusOut>", lambda e: self._refresh_cost(), add="+")
+
+    # NOTES FOR THE TRANSLATOR (v0.10.2 · RS6) ─────────────────────────────────────────────
+    def _notes_text(self) -> str:
+        box = getattr(self, "_notes_box", None)
+        if box is None:
+            return ""
+        try:
+            return box.get("1.0", "end").strip()[:NOTES_MAX]
+        except tk.TclError:
+            return ""
+
+    def _set_notes(self, text: str):
+        box = getattr(self, "_notes_box", None)
+        if box is not None:
+            box.delete("1.0", "end")
+            box.insert("1.0", (text or "").strip()[:NOTES_MAX])
+            box.edit_reset()
+        self._notes_saved = (text or "").strip()[:NOTES_MAX]
+        self._notes_changed()
+
+    def _notes_changed(self):
+        box = getattr(self, "_notes_box", None)
+        if box is None:
+            return
+        text = box.get("1.0", "end-1c")
+        if len(text) > NOTES_MAX:                                  # the limit: extra characters are cut
+            box.delete(f"1.0+{NOTES_MAX}c", "end")
+            text = text[:NOTES_MAX]
+        self._notes_count.configure(text=f"{len(text)} / {NOTES_MAX}",
+                                    fg=COLORS["warning"] if len(text) >= NOTES_MAX else COLORS["text_dim"])
+        unsaved = text.strip() != getattr(self, "_notes_saved", "")
+        self._notes_hint.configure(text=t_('notes.unsaved') if unsaved and self.input_path else t_('notes.hint'))
+
+    def _show_notes_window(self):
+        """The same notes in a small window (the inline box is below the fold at 1100 × 700)."""
+        C = COLORS
+        dlg = self._dialog(t_('notes.heading_plain'), 520, 260)
+        txt = tk.Text(dlg, height=6, wrap="word", font=FONTS["small"], bg=C["bg_input"], fg=C["text"],
+                      insertbackground=C["text"], relief="flat", highlightbackground=C["border"], highlightthickness=1)
+        txt.pack(fill="both", expand=True, padx=16, pady=(14, 4))
+        txt.insert("1.0", self._notes_text())
+        cnt = tk.Label(dlg, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="e")
+        cnt.pack(fill="x", padx=16)
+
+        def upd(_e=None):
+            t = txt.get("1.0", "end-1c")
+            if len(t) > NOTES_MAX:
+                txt.delete(f"1.0+{NOTES_MAX}c", "end")
+            cnt.configure(text=f"{min(len(t), NOTES_MAX)} / {NOTES_MAX}")
+        txt.bind("<KeyRelease>", upd)
+        upd()
+
+        def ok():
+            self._notes_box.delete("1.0", "end")
+            self._notes_box.insert("1.0", txt.get("1.0", "end-1c").strip()[:NOTES_MAX])
+            self._notes_changed()
+            self._refresh_cost()
+            dlg.destroy()
+        self._notes_dlg_ok = ok
+        bar = tk.Frame(dlg, bg=C["bg_card"])
+        bar.pack(fill="x", padx=16, pady=10)
+        self._flat_btn(bar, t_('rs4.ok'), ok, primary=True).pack(side="right")
+        self._flat_btn(bar, t_('notes.save'), lambda: (ok(), self._save_notes_sidecar())).pack(side="right", padx=(0, 6))
+        self._notes_dlg = dlg
+
+    def _save_notes_sidecar(self):
+        if not self.input_path:
+            messagebox.showwarning(t_('save_glossary_sidecar.no_file'), t_('save_glossary_sidecar.open_a_subtitle_first'))
+            return
+        path = notes_sidecar_path(self.input_path)
+        text = self._notes_text()
+        try:
+            if text:
+                path.write_text(text + "\n", encoding="utf-8")
+            elif path.exists():
+                path.write_text("", encoding="utf-8")                # emptied: the file stays, empty
+            self._notes_saved = text
+            self._notes_changed()
+            self._log(t_('notes.saved_to', path=path), "info")
+        except Exception as e:
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), str(e))
+
+    def _confirm_notes_switch(self) -> bool:
+        """Before another subtitle replaces this one: offer to save changed notes (as for names)."""
+        text = self._notes_text()
+        if not self.input_path or text == getattr(self, "_notes_saved", ""):
+            return True
+        ans = messagebox.askyesnocancel(t_('notes.heading_plain'),
+                                        t_('notes.save_before_switch', p1=Path(self.input_path).name,
+                                           p2=notes_sidecar_path(self.input_path).name), parent=self)
+        if ans is None:
+            return False
+        if ans:
+            self._save_notes_sidecar()
+        return True
+
+    def _load_notes_for(self, shown: str):
+        side = notes_sidecar_path(shown)
+        text = ""
+        if side.exists():
+            try:
+                text = side.read_text(encoding="utf-8-sig")
+                self._log(t_('notes.loaded', p0=side.name), "info")
+            except Exception as e:
+                self._log(t_('load_source_file.could_not_read_p0_e', p0=side.name, e=e), "warn")
+        self._set_notes(text)
 
     def _wrap_left_labels(self, width):
         for w in (self._opt_summary, self._out_line, self._hint, self._cost_detail):
@@ -4658,6 +5298,7 @@ class App(tk.Tk):
                 n.configure(wraplength=w)
         left.bind("<Configure>", wrap_expl)
         self._check(left, t_('fix_tab.remove_ad_and_credit_lines_they'), self.remove_ads)
+        self._link(left, t_('quality.fix_tab_link'), self._show_quality, font=FONTS["small"]).pack(anchor="w", pady=(4, 0))
         btns = tk.Frame(band, bg=C["bg_card"])
         btns.grid(row=0, column=1, sticky="n")
         btns.columnconfigure(0, weight=1, uniform="fixbtn")
@@ -4752,6 +5393,7 @@ class App(tk.Tk):
         if not self._repair_undo_ok():
             return
         blocks, problems, removed, _maps = self._repair_snapshot
+        self._drop_quality_undo()                       # v0.10.2
         self.source_blocks = blocks
         self.doc.blocks = blocks
         self.problems = problems
@@ -5267,15 +5909,16 @@ class App(tk.Tk):
 
         frame = tk.Frame(tv, bg=C["bg_card"])
         frame.pack(fill="both", expand=True)
-        cols = ("num", "time", "src", "dst", "flag")
+        cols = ("num", "time", "src", "dst", "cps", "flag")                 # v0.10.2 (RS1): CPS column
         self.tree = ttk.Treeview(frame, columns=cols, show="headings", style="Subs.Treeview", selectmode="browse")
-        widths = {"num": 54, "time": 180, "src": 300, "dst": 300, "flag": 34}
+        widths = {"num": 54, "time": 180, "src": 300, "dst": 300, "cps": 48, "flag": 34}
         for c in cols:
             self.tree.column(c, width=self.px(widths[c]), stretch=c in ("src", "dst"),
-                             anchor="center" if c == "flag" else "w", minwidth=self.px(30))
+                             anchor="center" if c in ("flag", "cps") else "w", minwidth=self.px(30))
         self.tree.heading("num", text="#", anchor="w")
         self.tree.heading("time", text=t_('subtitles_tab.time'), anchor="w")
         self.tree.heading("flag", text="⚑")
+        self.tree.heading("cps", text=t_('rs1.cps_heading'))
         self._update_table_headings()
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview, style="D.Vertical.TScrollbar")
         self.tree.configure(yscrollcommand=sb.set)
@@ -5303,7 +5946,7 @@ class App(tk.Tk):
         width = self.tree.winfo_width()
         if width <= 1:
             return
-        fixed = sum(int(self.tree.column(c, "width")) for c in ("num", "time", "flag"))
+        fixed = sum(int(self.tree.column(c, "width")) for c in ("num", "time", "cps", "flag"))
         src, dst = table_column_widths(width - fixed - 2, bool(self._tr_lines), self.px(170))
         if (int(self.tree.column("src", "width")), int(self.tree.column("dst", "width"))) != (src, dst):
             self.tree.column("src", width=src)
@@ -5374,12 +6017,21 @@ class App(tk.Tk):
         src = " / ".join(l for l in b["text_lines"] if l.strip())
         dst = " / ".join(l for l in self._tr_lines.get(i, []) if l.strip()) if i in self._tr_lines else ""
         flag = "⚠" if i in self._flags else ""
-        return (b["id"], tcol, src, dst, flag)
+        cps = ""
+        if s is not None and e > s:                       # v0.10.2 (RS1): the translation's speed once there
+            lines = self._tr_lines[i] if i in self._tr_lines else b["text_lines"]
+            c = srt_quality.chars(lines) * 1000 / (e - s)
+            if c:
+                lim = getattr(self, "_table_cps", 0) or STATS_FAST_CPS
+                cps = f"{round(c)}" + (" ▲" if c > lim else "")
+        return (b["id"], tcol, src, dst, cps, flag)
 
     def _fill_table(self):
         if not hasattr(self, "tree"):
             return
         self._update_filter_buttons()
+        self._table_cps = self._qprofile(self.target_lang.get() if self._tr_lines else
+                                         (self._detected_code or self.source_lang.get())).cps
         sel = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         f, q = self._filter.get(), self._search.get().strip().lower()
@@ -5742,7 +6394,7 @@ class App(tk.Tk):
             b = tk.Label(row, text=note if ready else t_('sync_tab.coming'), font=FONTS["tiny"], bg=C["bg_card"],
                          fg=C["text_dim"], cursor="hand2")
             b.pack(side="right", padx=(0, 8))
-            Tooltip(a, note if ready else t_('sync_tab.coming'))
+            Tooltip(a, (t_('ux1.method_tip') if key == "auto_track" else note) if ready else t_('sync_tab.coming'))
 
             def fit(e, a=a, b=b):                      # UI1: the note only when label and note both fit
                 room = e.width - a.winfo_reqwidth() - b.winfo_reqwidth() - self.px(12)
@@ -5972,7 +6624,8 @@ class App(tk.Tk):
         return p
 
     def _build_track_panel(self, host):
-        """Track in a video (S5): a subtitle inside an MKV/MP4 becomes the reference for To another subtitle."""
+        """Sub from video (S5; named so since v0.10.2, UX1): a subtitle inside an MKV/MP4 becomes the reference for To
+        another subtitle."""
         C = COLORS
         p = tk.Frame(host, bg=C["bg_card"])
         row = tk.Frame(p, bg=C["bg_card"])
@@ -6242,7 +6895,7 @@ class App(tk.Tk):
             f["cuts"].configure(text=t_('left.none') if len(res.segments) == 1 else
                                 (f"{len(res.segments) - 1}" if res.status == "cut" else
                                  t_('sync_facts.p0_sections', p0=len(res.segments))))
-            f["match"].configure(text=f"{num(res.overlap_before, '.2f')} → {num(res.overlap_after, '.2f')}")
+            f["match"].configure(text=f"{num(res.overlap_before, '.1%')} → {num(res.overlap_after, '.1%')}")
             f["unmatched"].configure(text=f"{len(res.unmatched)}")
             return
         if self._sync_method in ("check", "folder", "auto_sub", "auto_video"):
@@ -6749,6 +7402,7 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_track_picker(self, video, tracks, purpose):
+        self._video_tracks = (video, list(tracks))          # v0.10.2 (UX1): for the target-track note
         name = Path(video).name
         text = [t for t in tracks if t["text"] and t.get("file")]
         if not text:
@@ -6826,6 +7480,46 @@ class App(tk.Tk):
         tv.bind("<Double-Button-1>", lambda e: act(primary))
         self._track_dlg = dlg
         self._track_tree = tv
+
+    # v0.10.2 (UX1): the video already has a subtitle track in the target language ───────────────────────
+    def _target_track_info(self):
+        origin = getattr(self, "_origin", None) or {}
+        vt = getattr(self, "_video_tracks", None)
+        if not origin.get("video") or not vt or not same_file(vt[0], origin["video"]):
+            return None, False
+        if origin.get("video") in getattr(self, "_ttrack_dismissed", set()):
+            return None, False
+        track, exact = target_track(vt[1], self.target_lang.get())
+        if track is None or (origin.get("track") or {}).get("file") == track.get("file"):
+            return None, False
+        return track, exact
+
+    def _update_target_track_note(self):
+        note = getattr(self, "_ttrack_note", None)
+        if note is None:
+            return
+        track, exact = self._target_track_info()
+        if track is None:
+            note.pack_forget()
+            return
+        tgt = lang_ui(self.target_lang.get())
+        name = tgt if exact else tgt.split(" — ")[0]
+        self._ttrack_lbl.configure(text=t_('ux1.note_exact' if exact else 'ux1.note_base', lang=name))
+        note.pack(fill="x", pady=(8, 0))
+
+    def _use_target_track(self):
+        """Load the video's track in the target language (no translation, no cost)."""
+        track, _exact = self._target_track_info()
+        if track is not None:
+            self._use_track(self._origin["video"], track, "source")
+
+    def _translate_anyway(self):
+        """Q10 point 6 (user: \"translate from the selected source\"): hide the note for this video and start the
+        translation of the open subtitle through the same handler as Start (every check of Start applies)."""
+        origin = getattr(self, "_origin", None) or {}
+        self._ttrack_dismissed = getattr(self, "_ttrack_dismissed", set()) | {origin.get("video")}
+        self._update_target_track_note()
+        self._start(sample=False)
 
     def _use_track(self, video, track, what):
         label = track_display(video, track)
@@ -6961,6 +7655,7 @@ class App(tk.Tk):
                     sp = srt_media.detect_speech(ff, video, stream["index"], duration, progress_audio, cancel,
                                                  channels=ch)
                     srt_media.save_cached_speech(video, stream["index"], sp, channels=ch)
+                self._last_speech = {"video": video, "times": [tuple(int(v) for v in x) for x in sp["times"]]}
                 res = srt_sync.match_speech(sp["times"], blocks, detect_cuts=cuts, progress=progress_match,
                                             cancel=cancel)
                 self._post(lambda: self._video_done(token, res, sp, track, blocks, check_only_name))
@@ -7139,8 +7834,9 @@ class App(tk.Tk):
         tv.pack(fill="both", expand=True)
         for r in rows:
             res = r["res"]
-            tv.insert("", "end", values=(Path(r["file"]).name, r["text"], f"{res.confidence:.2f}" if res else "",
-                                         f"{res.overlap_before:.2f} → {res.overlap_after:.2f}" if res else ""))
+            tv.insert("", "end", values=(Path(r["file"]).name, r["text"], num(res.confidence, '.1%') if res else "",
+                                         f"{num(res.overlap_before, '.1%')} → {num(res.overlap_after, '.1%')}"
+                                         if res else ""))
         text = folder_report_text(ref_name, rows)
 
         def save():
@@ -7203,6 +7899,7 @@ class App(tk.Tk):
         self._refresh_cost()
         self._sync_recompute()
         self.status_text.set(t_('sync_apply.synced_in_the_app_p0_translate', p0=tmap.label))
+        self._drop_quality_undo()                       # v0.10.2: quality Undo never reverts a sync
 
     def _sync_undo(self):
         snap = self._sync_snapshot
@@ -7225,6 +7922,7 @@ class App(tk.Tk):
         self._refresh_cost()
         self._sync_recompute()
         self.status_text.set(t_('sync_undo.sync_undone_the_original_times_are_2'))
+        self._drop_quality_undo()
 
     def _sync_report_info(self, tmap, res, old_blocks, auto=None) -> dict:
         doc = self.doc
@@ -7377,7 +8075,9 @@ class App(tk.Tk):
         if not getattr(self, "_ff_status", None) or not self._ff_status.winfo_exists():
             return
         ff = self._ffmpeg()
-        where = {"settings": t_('ff_status.chosen_file'), "downloaded": t_('ff_status.downloaded_by_the_app'), "path": t_('ff_status.on_the_path')}
+        where = {"settings": t_('ff_status.chosen_file'), "downloaded": t_('ff_status.downloaded_by_the_app'), "path": t_('ff_status.on_the_path'),
+                 "registry": t_('af1.on_the_path_registry'), "known": t_('af1.known_folder'),          # v0.10.2 (AF1)
+                 "scan": t_('af1.found_by_search')}
         if ff:
             self._ff_status.configure(text=t_('ff_status.found_p0_p1', p0=where[ff['source']], p1=middle_ellipsis(ff['ffmpeg'], 60)),
                                       fg=COLORS["success"])
@@ -7385,6 +8085,26 @@ class App(tk.Tk):
         else:
             self._ff_status.configure(text=t_('ff_status.not_found_download_it_or_choose'), fg=COLORS["text_dim"])
             self._ff_tip.text = ""
+
+    def _ffmpeg_search_again(self):
+        """AF1: look in the usual download and package folders (a few levels deep); a working copy found is kept
+        in Settings, so the next start finds it at once."""
+        if getattr(self, "_ff_status", None) is not None and self._ff_status.winfo_exists():
+            self._ff_status.configure(text=t_('af1.searching'), fg=COLORS["text_dim"])
+
+        def work():
+            srt_media._WORKS_CACHE.clear()
+            ff = srt_media.find_ffmpeg(self._ffmpeg_path, deep=True)
+
+            def done():
+                if ff and ff["source"] in ("scan", "known", "registry"):
+                    self._ffmpeg_path = ff["ffmpeg"]
+                    save_config({"ffmpeg_path": self._ffmpeg_path})
+                self._log(t_('af1.search_result', p0=ff["ffmpeg"]) if ff else t_('af1.search_none'),
+                          "info" if ff else "warn")
+                self._update_ff_status()
+            self._post(done)
+        threading.Thread(target=work, daemon=True).start()
 
     def _choose_ffmpeg(self, then=None):
         path = filedialog.askopenfilename(title=t_('choose_ffmpeg.choose_ffmpeg_exe_ffprobe_exe_must'),
@@ -7565,6 +8285,10 @@ class App(tk.Tk):
     def _job_start(self, key: str, tab=None, determinate: bool = False):
         """A long job began (call on the Tk thread; workers use _post)."""
         self._jobs[key] = {"tab": tab, "pct": 0.0 if determinate else None, "t": time.time()}
+        if key == "sync" and getattr(self, "run_log_on", None) is not None and self.run_log_on.get():
+            self._sync_rl = RunLog("sync", self.input_path)               # v0.10.2 (AF4): a sync run log
+            self._sync_rl.event("start", app=APP_VERSION, method=getattr(self, "_sync_method", ""),
+                                blocks=len(self.source_blocks), file=Path(self.input_path or "").name)
         self._pl_flash = None
         if hasattr(self, "_log_run"):
             self._log_run += 1                   # v0.10.1 (LG1): "This run only" starts here
@@ -7579,6 +8303,12 @@ class App(tk.Tk):
     def _job_end(self, key: str, ok: bool = True):
         if self._jobs.pop(key, None) is None:
             return
+        rl = getattr(self, "_sync_rl", None) if key == "sync" else None
+        if rl is not None:
+            res = (getattr(self, "_auto", None) or {}).get("res")
+            rl.event("end", status="ok" if ok else "failed", verdict=getattr(res, "status", None),
+                     confidence=getattr(res, "confidence", None), kind=(getattr(self, "_auto", None) or {}).get("kind"))
+            self._sync_rl = None
         if not self._jobs:
             self._pl_flash = ("done", time.time() + DONE_FLASH_S) if ok else ("fail", None)
         self._kick_activity()
@@ -7840,7 +8570,8 @@ class App(tk.Tk):
                     glossary=self._glossary_terms(), batch_size=self._int(self.batch_size, 25, 5, 60),
                     translate_cues=self.translate_cues.get(), target_code=self.target_lang.get(),
                     src_label=_LANG_LABEL.get(self.source_lang.get(), self.source_lang.get()),
-                    tgt_label=_LANG_LABEL.get(self.target_lang.get(), self.target_lang.get()))
+                    tgt_label=_LANG_LABEL.get(self.target_lang.get(), self.target_lang.get()),
+                    budget=self._qprofile(self.target_lang.get()), notes=self._notes_text())
         if exact:
             self._cost_method.configure(text=t_('refresh_cost.counting'))
 
@@ -7922,12 +8653,7 @@ class App(tk.Tk):
                                 parent=self._settings_dlg if self._settings_dlg else self)
             return
         cmd = [program_path()] if IS_FROZEN else [sys.executable, str(Path(__file__).resolve())]
-        self._on_close()
-        try:
-            subprocess.Popen(cmd, cwd=str(APP_DIR), close_fds=True,
-                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        except OSError as e:
-            print("restart failed:", e)
+        self._start_other_copy(cmd, cwd=str(APP_DIR))           # v0.10.2 (AF5): close, release, then start
 
     def _choice(self, parent, label, var, options, width=34):
         r = tk.Frame(parent, bg=COLORS["bg_card"])
@@ -8073,6 +8799,9 @@ class App(tk.Tk):
             tk.Label(frow2, text=t_('ensure_ffmpeg.install_it_with_your_package_manager'), font=FONTS["tiny"],
                      fg=C["text_dim"], bg=C["bg_card"]).pack(side="left", padx=(16, 0))
         self._link(frow2, t_('select_sync_method.check'), self._update_ff_status, font=FONTS["small"]).pack(side="left", padx=(16, 0))
+        sa = self._link(frow2, t_('af1.search_again'), self._ffmpeg_search_again, font=FONTS["small"])   # v0.10.2 (AF1)
+        sa.pack(side="left", padx=(16, 0))
+        Tooltip(sa, t_('af1.search_again_tip'))
         tk.Label(p, text=t_('settings.needed_for_sync_to_the_video'),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(560)).pack(fill="x", padx=20, pady=(4, 0))
@@ -8096,6 +8825,9 @@ class App(tk.Tk):
         tk.Label(p, text=t_('settings.smart_wraps_each_line_in_direction'),
                  font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w", justify="left",
                  wraplength=self.px(560)).pack(fill="x", padx=20, pady=(2, 0))
+        self._section(p, t_('af4.run_log_section'))                                    # v0.10.2 (AF4)
+        self._check(p, t_('af4.run_log_on'), self.run_log_on, t_('af4.run_log_on_tip'))
+        self._check(p, t_('af4.run_log_copy'), self.run_log_copy, t_('af4.run_log_copy_tip'))
         self._section(p, t_('settings.sync_check'))
         self._check(p, t_('settings.check_the_timing_when_a_subtitle'), self.sync_check_on_load,
                     t_('settings.compares_it_with_the_context_file'))
@@ -8143,12 +8875,98 @@ class App(tk.Tk):
             tk.Label(p, text=text, font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
                      wraplength=self.px(560), justify="left").pack(fill="x", padx=20, pady=2)
 
+        # QUALITY (v0.10.2 · RS1, approved mock-up Q10: a fifth tab)
+        p = page(t_('settings.tab_quality'))
+        self._build_quality_settings(p)
+
         def close():
             save_patterns()
             save_config(self._settings_snapshot())
             dlg.destroy()
         dlg.protocol("WM_DELETE_WINDOW", close)
         self._flat_btn(dlg, t_('options.close'), close, primary=True, padx=20, pady=5).pack(side="bottom", pady=12)
+
+    def _build_quality_settings(self, p):
+        """Settings → Quality: the three profiles, their limits for the target language and where the numbers
+        come from (BBC link, Netflix guides, or your own limits)."""
+        C = COLORS
+        self._section(p, t_('settings.quality_profile'))
+        info = {}
+        for key in ("streaming", "bbc", "custom"):
+            rb = tk.Radiobutton(p, text=t_(f'quality.profile.{key}'), variable=self.quality_profile, value=key,
+                                font=FONTS["small"], fg=C["text"], bg=C["bg_card"], selectcolor=C["bg_input"],
+                                activebackground=C["bg_card"], activeforeground=C["text_bright"], anchor="w",
+                                cursor="hand2", command=lambda: chosen())
+            rb.pack(fill="x", padx=16, pady=(4, 0))
+            lim = tk.Label(p, text="", font=FONTS["tiny"], fg=C["text"], bg=C["bg_card"], anchor="w",
+                           justify="left", wraplength=self.px(540))
+            lim.pack(fill="x", padx=40)
+            src = tk.Label(p, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
+                           justify="left", wraplength=self.px(540))
+            src.pack(fill="x", padx=40)
+            url = srt_quality.QUALITY_SOURCES[key][1]
+            if url:
+                self._link(p, t_('settings.quality_open_source'), lambda u=url: webbrowser.open(u)).pack(
+                    anchor="w", padx=40)
+            info[key] = (lim, src)
+        prev = [self.quality_profile.get()]
+
+        def chosen():
+            """Mock-up 2: Custom starts from the profile chosen before (its limits for the target language)."""
+            now = self.quality_profile.get()
+            if now == "custom" and prev[0] != "custom":
+                base_p = srt_quality.profile_for(prev[0], self.target_lang.get())
+                self._quality_custom = {k: getattr(base_p, k) for k in srt_quality.CUSTOM_KEYS}
+                for k, v in custom_vars.items():
+                    v.set(str(self._quality_custom[k]))
+            prev[0] = now
+            refresh()
+        self._section(p, t_('settings.quality_custom_limits'))
+        grid = tk.Frame(p, bg=C["bg_card"])
+        grid.pack(fill="x", padx=20)
+        base = srt_quality.profile_for("custom", self.target_lang.get(), self._quality_custom)
+        fields = (("cps", t_('settings.quality_cps'), 4, 40, 1), ("max_chars", t_('settings.quality_chars'), 10, 80, 1),
+                  ("max_lines", t_('settings.quality_lines'), 1, 4, 1), ("min_ms", t_('settings.quality_min_ms'), 0, 3000, 50),
+                  ("max_ms", t_('settings.quality_max_ms'), 0, 20000, 500))
+        spins = []
+        custom_vars = {}
+        for r, (key, label, lo, hi, inc) in enumerate(fields):
+            tk.Label(grid, text=label, font=FONTS["small"], fg=C["text_dim"], bg=C["bg_card"], anchor="w").grid(
+                row=r, column=0, sticky="w", pady=2)
+            var = tk.StringVar(value=str(getattr(base, key)))
+            custom_vars[key] = var
+            sp = tk.Spinbox(grid, from_=lo, to=hi, increment=inc, textvariable=var, width=7, font=FONTS["small"],
+                            bg=C["bg_input"], fg=C["text"], buttonbackground=C["bg_mid"], relief="flat",
+                            insertbackground=C["text"], highlightbackground=C["border"], highlightthickness=1)
+            sp.grid(row=r, column=1, sticky="w", padx=(12, 0), pady=2)
+            _no_wheel(sp)
+
+            def changed(*_a, k=key, v=var, lo=lo, hi=hi):
+                try:
+                    x = srt_i18n.parse_number(v.get())
+                except ValueError:
+                    return
+                self._quality_custom[k] = max(lo, min(hi, x))
+                refresh()
+            var.trace_add("write", changed)
+            spins.append(sp)
+        tk.Label(p, text=t_('settings.quality_used_by'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"],
+                 anchor="w", justify="left", wraplength=self.px(560)).pack(fill="x", padx=20, pady=(10, 0))
+
+        def refresh():
+            tgt = self.target_lang.get()
+            for key, (lim, src) in info.items():
+                prof = srt_quality.profile_for(key, tgt, self._quality_custom)
+                lim.configure(text=t_('settings.quality_limits_for', lang=lang_ui(tgt).split(' — ')[0],
+                                      limits=srt_quality.profile_summary(prof)))
+                src.configure(text=srt_quality.profile_source(prof).split(': http')[0])
+            on = self.quality_profile.get() == "custom"
+            for sp in spins:
+                sp.configure(state="normal" if on else "disabled")
+            if self.source_blocks:
+                self._update_stats()
+                self._fill_table()
+        refresh()
 
     def _last_dir_display(self) -> str:
         d = self._last_output_dir
@@ -8318,6 +9136,29 @@ class App(tk.Tk):
         t.bind("<Configure>", fit)
         return t
 
+    def _open_logs_folder(self):
+        d = logs_dir()
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(d))                         # noqa: S606 (a folder the app owns)
+            else:
+                open_in_file_manager(d)
+        except Exception as e:
+            self._log(t_('open_path_folder.could_not_open_the_folder_e', e=e), "warn")
+
+    def _diagnostics(self) -> str:
+        ff = None
+        try:
+            ff = self._ffmpeg()
+        except Exception:
+            pass
+        paths = {"App": str(Path(program_path()) if IS_FROZEN else Path(__file__).resolve()),
+                 "Settings file": str(CONFIG_PATH), "Logs": str(logs_dir()),
+                 "FFmpeg": ff["ffmpeg"] if ff else "-", "Interface": srt_i18n.language()}
+        return diagnostics_text(app_version_info(str(self.tk.call("info", "patchlevel"))), paths,
+                                secrets=(self._api_key, os.environ.get("ANTHROPIC_API_KEY", "")))
+
     def _show_about(self):
         dlg0 = getattr(self, "_about_dlg", None)
         if dlg0 is not None and dlg0.winfo_exists():
@@ -8404,6 +9245,10 @@ class App(tk.Tk):
         cp = self._link(vi, t_('log_tab.copy'), lambda: self._copy_text(info, t_('about.version_info_copied')), bg=bg)
         cp.pack(side="left", padx=(8, 0))
         Tooltip(cp, t_('about.copy_the_version_details_e_g'))
+        dg = self._link(vi, t_('af4.copy_diagnostics'), lambda: self._copy_text(self._diagnostics(),
+                                                                                t_('af4.diagnostics_copied')), bg=bg)
+        dg.pack(side="left", padx=(12, 0))
+        Tooltip(dg, t_('af4.copy_diagnostics_tip'))
         dlg.bind("<Return>", lambda e: dlg.destroy())
         try:
             dlg.update()                 # lets the wrapped sentences find their height first
@@ -8422,6 +9267,66 @@ class App(tk.Tk):
             res = check_latest_release()
             self._post(lambda: self._update_result(res, manual))
         threading.Thread(target=work, daemon=True).start()
+
+    # DOWNLOAD AND INSTALL AN UPDATE (v0.10.2 · AF3 / X3) ─────────────────────────────────────
+    def _can_install_update(self) -> bool:
+        return IS_FROZEN and os.name == "nt"
+
+    def _install_update(self, version: str):
+        """Download the release zip (.part, progress, Cancel), check its SHA-256, unpack it next to the running
+        folder (never touched), then offer to start it: this window closes first (AF5 order)."""
+        if not self._can_install_update():
+            messagebox.showinfo(t_('af3.download_install'), t_('af3.from_source'), parent=self)
+            return
+        C = COLORS
+        dlg = self._dialog(t_('af3.download_install'), 460, 140)
+        lbl = tk.Label(dlg, text=t_('af3.downloading', version=version, pct=""), font=FONTS["small"], fg=C["text"],
+                       bg=C["bg_card"])
+        lbl.pack(pady=(20, 10))
+        self._upd_cancel = False
+        self._flat_btn(dlg, t_('auto_panel.cancel'), lambda: setattr(self, "_upd_cancel", True)).pack()
+        running = Path(program_path()).parent
+        work = logs_dir().parent / "cache" / "updates"
+        ua = f"SRT-Studio/{APP_VERSION}"
+
+        def prog(done, total):
+            pct = f"{done * 100 // total} %" if total else f"{done // 1_000_000} MB"
+            self._post(lambda: dlg.winfo_exists() and lbl.configure(text=t_('af3.downloading', version=version, pct=pct)))
+
+        def work_():
+            try:
+                info = srt_update.release_info(ua)
+                z = srt_update.download_zip(info, work, ua, progress=prog, cancel=lambda: self._upd_cancel)
+                folder = srt_update.safe_unpack(z, srt_update.target_folder(info["version"], running))
+                exe = srt_update.new_exe(folder)
+                try:
+                    z.unlink()
+                except OSError:
+                    pass
+                self._post(lambda: self._update_installed(dlg, info["version"], folder, exe))
+            except Exception as e:
+                msg = str(e)
+                self._post(lambda: (dlg.winfo_exists() and dlg.destroy(),
+                                    messagebox.showerror(t_('af3.failed'), msg, parent=self)))
+        threading.Thread(target=work_, daemon=True).start()
+
+    def _update_installed(self, dlg, version, folder, exe):
+        if dlg.winfo_exists():
+            dlg.destroy()
+        self._log(t_('af3.installed_title') + f": {folder}", "success")
+        if messagebox.askyesno(t_('af3.installed_title'), t_('af3.installed', version=version, folder=str(folder)),
+                               parent=self):
+            self._start_other_copy([str(exe)], cwd=str(Path(exe).parent))
+
+    def _start_other_copy(self, cmd: list, cwd: str):
+        """AF5 order (update or Restart now): this window closes and releases the single-instance lock first,
+        then the other copy starts, so it is never swallowed by this window."""
+        self._on_close()
+        try:
+            subprocess.Popen(cmd, cwd=cwd, close_fds=True,
+                             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        except OSError as e:
+            print("start failed:", e)
 
     def _update_result(self, res: dict, manual: bool):
         self._update_busy = False
@@ -8449,7 +9354,10 @@ class App(tk.Tk):
                                  [(t_('result.your_version'), cur, C["text"]), (t_('result.new_version'), res["version"], C["success"]),
                                   (t_('ensure_ffmpeg.download'), res["url"], C["text_dim"])],
                                  [(t_('result.skip_this_version'), skip, False), (t_('save_failed.close'), lambda: None, False),
-                                  (t_('result.open_download_page'), lambda: self._open_url(res["url"]), True)])
+                                  (t_('result.open_download_page'), lambda: self._open_url(res["url"]),
+                                   not self._can_install_update())]
+                                 + ([(t_('af3.download_install'), lambda: self._install_update(res["version"]), True)]
+                                    if self._can_install_update() else []))
         elif res["status"] == "latest":
             self.status_text.set(t_('result.you_have_the_latest_version_cur', cur=cur))
             self._message_dialog(t_('about.check_for_updates'), t_('result.you_have_the_latest_version'),
@@ -8691,8 +9599,9 @@ class App(tk.Tk):
             return
         shown = display or path
         if not same_file(shown, self.input_path):
-            if not self._confirm_names_switch():
+            if not self._confirm_names_switch() or not self._confirm_notes_switch():
                 return
+            self._load_notes_for(shown)                  # v0.10.2 (RS6): each file has its own notes
             self._cols_user = False              # v0.9.1 (X7): automatic column widths again for a new file
             self._set_names("")
             self._names_status.set("")
@@ -8702,6 +9611,7 @@ class App(tk.Tk):
         self.doc = doc
         self.source_blocks = doc.blocks
         self.translated_blocks, self._tr_lines, self._flags, self.qc_issues = [], {}, {}, []
+        self._qsnap = None                       # v0.10.2: Undo of a quality fix belongs to one file
         self._repair_log = []
         self._repair_snapshot = None             # v0.10.1 (LY1): Undo of Fix all belongs to one file
         self.input_path = shown
@@ -8727,6 +9637,14 @@ class App(tk.Tk):
         self._log(t_('load_source_file.detected_lang_auto_batch_sug', lang=lang, sug=sug), "info" if self._detected_code else "warn")
         if self.problems:
             self._log(t_('load_source_file.source_check_p0_problem_s_see', p0=len(self.problems)), "warn")
+        try:                                               # v0.10.2 (RS1): reading speed of the source
+            prof = self._qprofile(self._detected_code or self.source_lang.get())
+            rep = srt_quality.check(to_quality_blocks(doc.blocks), prof)
+            self._source_quality = rep
+            self._log(t_('rs1.source_reading', text=reading_summary(rep, prof)), "info")
+        except Exception as e:
+            self._source_quality = None
+            self._log(t_('rs1.check_failed', e=e), "warn")
 
         sidecar = glossary_sidecar_path(shown)
         if sidecar.exists():
@@ -8784,7 +9702,15 @@ class App(tk.Tk):
         if origin:
             chips.insert(0, (t_('file_info.from_p0_track_p1', p0=Path(origin['video']).suffix.lstrip('.').upper(), p1=origin['track']['n']),
                              "ok"))
+        qs = getattr(self, "_qscore", None)                 # v0.10.2 (QS1): only after a check has run
+        if qs and qs.get("file") == self.input_path:
+            chips.append((srt_quality.score_text(qs["score"]), "ok" if qs["score"] >= 75 else "warn"))
         self._chip_widgets = [self._chip(self._chips, text, kind) for text, kind in chips]
+        if qs and qs.get("file") == self.input_path:
+            w = self._chip_widgets[-1]
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda e: self._show_quality())
+            Tooltip(w, t_('qs1.chip_tip_translation' if qs.get("kind") == "translation" else 'qs1.chip_tip_source'))
         self._chip_texts = [text for text, _ in chips]        # in the order shown
         self._chips_width = None
         self._flow_chips()
@@ -8795,6 +9721,7 @@ class App(tk.Tk):
         self._update_stats()
         self._update_linked()
         self._update_translation_row()
+        self._update_target_track_note()                 # v0.10.2 (UX1)
         self._update_output_line()
 
     def _update_repair_row(self):
@@ -8895,6 +9822,7 @@ class App(tk.Tk):
         if doc is None or self.is_translating:
             return
         import copy
+        self._drop_quality_undo()                       # v0.10.2
         self._repair_snapshot = (copy.deepcopy(self.source_blocks), list(self.problems), set(doc.removed_events),
                                  len(doc.time_maps))
         fixed, log, removed = repair_blocks(self.source_blocks, self.problems, self.remove_ads.get(), doc.is_srt)
@@ -9016,6 +9944,8 @@ class App(tk.Tk):
             "src_code": self.source_lang.get(), "tgt_code": self.target_lang.get(),
             "api_key": self._api_key.strip(), "output_path": self.output_path,
             "ctx": self.context_blocks if engine == "claude" else [],
+            "budget": self._qprofile(self.target_lang.get()), "notes": self._notes_text(),   # v0.10.2 RS2/RS6
+            "run_log": (self.run_log_on.get(), self.run_log_copy.get()),                      # v0.10.2 AF4
             "file": self.input_path, "offset": offset, "doc": self.doc,
             "estimate": self._run_estimate(blocks, sample, bsize, glossary) if engine == "claude" else None,
             "output_format": self.output_format.get(), "output_encoding": self.output_enc.get(),
@@ -9024,6 +9954,7 @@ class App(tk.Tk):
             "rtl": (self.rtl_method.get() if self.rtl_on.get() and self.target_lang.get() in RTL_LANGS
                     else "off"),                                                   # v0.10.1 (RT1)
         }
+        self._drop_quality_undo()                       # v0.10.2: a new run makes the quality Undo and score stale
         threading.Thread(target=self._worker, args=(blocks, sample, glossary, run), daemon=True).start()
 
     def _run_estimate(self, blocks, sample, bsize, glossary) -> dict:
@@ -9036,7 +9967,8 @@ class App(tk.Tk):
                                  glossary=glossary, batch_size=bsize, translate_cues=self.translate_cues.get(),
                                  target_code=self.target_lang.get(),
                                  src_label=_LANG_LABEL.get(self.source_lang.get(), self.source_lang.get()),
-                                 tgt_label=_LANG_LABEL.get(self.target_lang.get(), self.target_lang.get()))
+                                 tgt_label=_LANG_LABEL.get(self.target_lang.get(), self.target_lang.get()),
+                                 budget=self._qprofile(self.target_lang.get()), notes=self._notes_text())
         except Exception:
             return {}
 
@@ -9064,6 +9996,15 @@ class App(tk.Tk):
         if engine == "claude":
             client = _anthropic().Anthropic(api_key=run["api_key"], max_retries=3, timeout=180)
 
+        rl = None                                                       # v0.10.2 (AF4): the run log
+        if (run.get("run_log") or (False, False))[0]:
+            rl = RunLog("sample" if sample else "translate", run.get("file") or "")
+            prof = run.get("budget")
+            rl.event("start", app=APP_VERSION, engine=engine, model=model_id if engine == "claude" else "",
+                     source=src_code, target=tgt_code, blocks=total, batch=bsize, workers=n_workers,
+                     cues="translate" if cues else "keep", profile=getattr(prof, "name", ""),
+                     context_file="yes" if ctx else "no", names=len(glossary),
+                     notes="yes" if run.get("notes") else "no", file=Path(run.get("file") or "").name)
         batches   = [blocks[i:i + bsize] for i in range(0, total, bsize)]
         n_batches = len(batches)
         results   = [None] * n_batches
@@ -9077,10 +10018,20 @@ class App(tk.Tk):
             e = max(timestamp_ms(b["timestamp"])[1] for b in batch)
             return context_window_text(ctx, s, e, idx / n_batches, (idx + 1) / n_batches)
 
-        def translate(batch, idx):
+        refused_src = set()                # v0.10.2 (RS6): RF1 blocks are never context
+        opts = {"budget": run.get("budget"), "notes": run.get("notes", "")}
+
+        def translate(batch, idx, attempt=0):
             if engine == "claude":
-                return claude_translate_batch(client, batch, src, tgt, model, glossary,
-                                              ctx_for(batch, idx), cues, usage)
+                lo = idx * bsize
+                win = None
+                if attempt == 0:           # decision 32: a resend after a bad reply goes without the window
+                    win = (context_lines(blocks, lo - CONTEXT_BEFORE, lo, cues, refused_src),
+                           context_lines(blocks, lo + len(batch), lo + len(batch) + CONTEXT_AFTER, cues, refused_src))
+                res = claude_translate_batch(client, batch, src, tgt, model, glossary,
+                                             ctx_for(batch, idx), cues, usage, opts={**opts, "window": win})
+                refused_src.update(lo + k for k, b in enumerate(res) if b.get("_refused"))
+                return res
             return [{**b, "text_lines": translate_free(b["text_lines"], src_code, tgt_code, cues)}
                     for b in batch]
 
@@ -9094,9 +10045,18 @@ class App(tk.Tk):
                 if self.cancel_flag or abort.is_set():
                     return idx, keep_original(batch)
                 try:
-                    return idx, translate(batch, idx)
+                    res = translate(batch, idx, attempt)
+                    if rl:
+                        rl.event("batch", n=idx + 1, of=n_batches, blocks=len(batch), attempt=attempt + 1,
+                                 missing=sum(1 for b in res if b.get("_untranslated")),
+                                 refused=sum(1 for b in res if b.get("_refused")),
+                                 resplit=sum(1 for b in res if b.get("_resplit")))
+                    return idx, res
                 except Exception as e:
                     is_fatal = _is_fatal(e)
+                    if rl:
+                        rl.event("batch_error", n=idx + 1, attempt=attempt + 1, error=type(e).__name__,
+                                 status=getattr(e, "status_code", None), fatal="yes" if is_fatal else "no")
                     if attempt < 2 and not is_fatal:
                         wait = 2 ** (attempt + 1)
                         self._log(t_('do_batch.batch_p0_attempt_p1_failed_p2', p0=idx + 1, p1=attempt + 1, p2=_err(e), wait=wait), "warn")
@@ -9175,6 +10135,17 @@ class App(tk.Tk):
 
         def finish():
             result["cost"] = usage.cost(price) if engine == "claude" else None
+            if rl:
+                status = ("cancelled" if result.get("cancelled") else "failed" if result.get("failed")
+                          else "save_error" if result.get("save_error") else "ok")
+                rl.event("end", status=status, reason=result.get("fail_kind"), translated=result.get("translated"),
+                         kept=len(result.get("kept") or []), refused=len(result.get("refused") or []),
+                         flagged=result.get("flagged"), calls=usage.calls, input=usage.input,
+                         output=usage.output, cost=(f"{result['cost']:.4f}" if result.get("cost") is not None
+                                                    else None),
+                         saved=Path(result.get("saved_path") or "").name)
+                if (run.get("run_log") or (False, False))[1] and result.get("saved_path"):
+                    rl.copy_next_to(result["saved_path"])
             if engine == "claude":
                 self._log(t_('finish.actual_cost_p0', p0=usage.summary(price)), "accent")
                 line = estimate_vs_actual(run.get("estimate") or {}, usage, result["cost"])
@@ -9198,9 +10169,10 @@ class App(tk.Tk):
             return
 
         # ── Quality control + repair pass ─────────────────────────────
-        issues = qc_report(blocks, out_blocks, glossary, cues)
+        issues = qc_report(blocks, out_blocks, glossary, cues, tgt_code)
         retry_idx = sorted({i for i, kind, _ in issues                  # v0.10.1 (RF1): a refused block is not resent
-                            if kind in ("untranslated", "unchanged", "empty_line", "placeholder", "name", "number")
+                            if kind in ("untranslated", "unchanged", "empty_line", "placeholder", "name", "number",
+                                        "wrong_script")                 # v0.10.2 (QC9); QC10 is never resent
                             and not out_blocks[i].get("_refused")})
         if retry_idx and engine == "claude" and client is not None:
             self._log(t_('worker.quality_control_p0_block_s_need', p0=len(retry_idx)), "accent")
@@ -9209,15 +10181,19 @@ class App(tk.Tk):
                 chunk = retry_idx[k:k + 8]
                 sub = [{kk: v for kk, v in blocks[i].items()} for i in chunk]
                 try:
-                    fixed = claude_translate_batch(client, sub, src, tgt, model, glossary, "", cues, usage)
+                    fixed = claude_translate_batch(client, sub, src, tgt, model, glossary, "", cues, usage,
+                                                   opts=opts)        # RS6: the QC pass goes without a window
                     for i, fb in zip(chunk, fixed):
                         if fb.get("_refused"):                    # RF1: refused in the QC pass → keep the first try
                             continue
                         out_blocks[i] = fb
                 except Exception as e:
                     self._log(t_('worker.qc_retry_failed_for_blocks_p0', p0=chunk[0] + 1, p1=chunk[-1] + 1, p2=_err(e)), "warn")
-            issues = qc_report(blocks, out_blocks, glossary, cues)
+            issues = qc_report(blocks, out_blocks, glossary, cues, tgt_code)
 
+        if rl:
+            kinds = collections.Counter(k for _i, k, _d in issues)
+            rl.event("qc", retried=len(retry_idx), **{k: v for k, v in sorted(kinds.items())})
         # ── v0.9.1 (X1): count what really changed; nothing at all → failed, no file ──
         translatable = [i for i, b in enumerate(blocks)
                         if any(not is_passthrough(l, cues) for l in b["text_lines"])]
@@ -9434,6 +10410,595 @@ class App(tk.Tk):
             pass
         return dlg
 
+    # ── CHECK QUALITY (v0.10.2 · RS1, RS3, QC1–QC10, QS1; approved mock-up 1) ─────────────────────────────
+    QC_ISSUE_KIND = {"untranslated": "untranslated", "unchanged": "unchanged", "empty_line": "empty",
+                     "placeholder": "placeholder", "name": "names", "number": "year", "line_count": "line_count",
+                     "refused": "refused", "wrong_script": "wrong_script", "resplit": "resplit"}
+
+    def _quality_subject(self) -> dict:
+        """What Check quality looks at: the translation after a full run (with its source scored beside it),
+        otherwise the open subtitle."""
+        tb = [b for b in (self.translated_blocks or []) if not b.get("_notice")]
+        if tb and len(tb) == len(self.source_blocks):
+            return {"kind": "translation", "blocks": tb, "lang": self.target_lang.get()}
+        return {"kind": "source", "blocks": self.source_blocks, "lang": self._detected_code or self.source_lang.get()}
+
+    def _quality_speech(self):
+        """QC8: the speech map of the linked video, when the sync already read it (never reads a video here)."""
+        sp = getattr(self, "_last_speech", None)
+        vid = getattr(self, "_video_path", "") or ((self._origin or {}).get("video") or "")
+        if sp and vid and same_file(sp.get("video", ""), vid):
+            return sp["times"]
+        return None
+
+    def _quality_check(self, subj=None):
+        subj = subj or self._quality_subject()
+        prof = self._qprofile(subj["lang"])
+        qb = to_quality_blocks(subj["blocks"])
+        names = self._glossary_terms()
+        if subj["kind"] == "translation":
+            extra = [srt_quality.Flag(i, self.QC_ISSUE_KIND[k], 1.0 if k != "resplit" else 0.5, {"text": d})
+                     for i, k, d in (self.qc_issues or [])
+                     if k in self.QC_ISSUE_KIND and k not in ("resplit", "wrong_script")]   # those two: the module
+            for i, k, _d in (self.qc_issues or []):
+                if k == "refused" and i < len(qb):
+                    qb[i]["_refused"] = True
+            for i, b in enumerate(subj["blocks"]):              # _resplit is on the block: the module flags it
+                qb[i]["_resplit"] = bool(b.get("_resplit"))
+            rep = srt_quality.check(qb, prof, source_blocks=to_quality_blocks(self.source_blocks), names=names,
+                                    speech=self._quality_speech(), target_lang=subj["lang"], extra_flags=extra)
+            src = srt_quality.check(to_quality_blocks(self.source_blocks),
+                                    self._qprofile(self._detected_code or self.source_lang.get()),
+                                    speech=self._quality_speech())
+        else:
+            rep = srt_quality.check(qb, prof, names=names, speech=self._quality_speech())
+            src = None
+        return subj, prof, qb, rep, src
+
+    def _set_qscore(self, kind: str, score: int):
+        old = getattr(self, "_qscore", None)
+        new = {"file": self.input_path, "kind": kind, "score": score}
+        if old != new:
+            self._qscore = new
+            self._update_file_info()
+
+    def _show_quality(self):
+        """The Check quality report (toolbar, Fix tab link)."""
+        if not self.source_blocks:
+            messagebox.showwarning(t_('save_glossary_sidecar.no_file'), t_('save_glossary_sidecar.open_a_subtitle_first'))
+            return
+        if self.is_translating:
+            return
+        if getattr(self, "_qdlg", None) is not None and self._qdlg.winfo_exists():
+            self._qdlg.destroy()
+        C = COLORS
+        dlg = self._dialog(t_('quality.window_title'), 1000, 680)
+        dlg.minsize(self.px(820), self.px(560))
+        self._qdlg = dlg
+        self._q_before = None
+        top = tk.Frame(dlg, bg=C["bg_card"])
+        top.pack(fill="x", padx=20, pady=(14, 4))
+        r = tk.Frame(top, bg=C["bg_card"])
+        r.pack(fill="x")
+        tk.Label(r, text=t_('quality.based_on_short'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"]).pack(side="left")
+        self._link(r, t_('quality.bbc_guidelines'), lambda: webbrowser.open(srt_quality.BBC_URL),
+                   font=FONTS["small"]).pack(side="left", padx=(4, 0))
+        self._q_profile_lbl = tk.Label(top, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w",
+                                       justify="left")
+        self._q_profile_lbl.pack(fill="x")
+        mid = tk.Frame(dlg, bg=C["bg_input"], highlightbackground=C["border"], highlightthickness=1)
+        mid.pack(fill="x", padx=20, pady=(6, 6))
+        left = tk.Frame(mid, bg=C["bg_input"])
+        left.pack(side="left", fill="y", padx=12, pady=8)
+        self._q_score = tk.Label(left, text="", font=FONTS["heading"], fg=C["text_bright"], bg=C["bg_input"], anchor="w")
+        self._q_score.pack(anchor="w")
+        self._q_sub = tk.Label(left, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"], anchor="w",
+                               justify="left")
+        self._q_sub.pack(anchor="w")
+        tk.Label(left, text=t_('quality.not_official'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"],
+                 anchor="w", justify="left", wraplength=self.px(420)).pack(anchor="w", pady=(4, 0))
+        self._q_tips = tk.Frame(mid, bg=C["bg_input"])
+        self._q_tips.pack(side="right", fill="both", expand=True, padx=12, pady=8)
+        body = tk.Frame(dlg, bg=C["bg_card"])
+        body.pack(fill="both", expand=True, padx=20)
+        self._q_kinds = ttk.Treeview(body, columns=("kind", "n", "rule"), show="headings", style="Subs.Treeview",
+                                     selectmode="browse", height=8)
+        for c, w, txt in (("kind", 215, t_('quality.col_check')), ("n", 50, "n"), ("rule", 150, t_('quality.col_rule'))):
+            self._q_kinds.heading(c, text=txt, anchor="w")
+            self._q_kinds.column(c, width=self.px(w), stretch=c == "rule", anchor="w")
+        self._q_kinds.pack(side="left", fill="y")
+        self._q_list = ttk.Treeview(body, columns=("num", "time", "kind", "detail"), show="headings",
+                                    style="Subs.Treeview", selectmode="extended")
+        for c, w, txt in (("num", 56, "#"), ("time", 80, t_('fix_tab.time')), ("kind", 215, t_('quality.col_check')),
+                          ("detail", 360, t_('fix_tab.detail'))):
+            self._q_list.heading(c, text=txt, anchor="w")
+            self._q_list.column(c, width=self.px(w), stretch=c == "detail", anchor="w")
+        sb = ttk.Scrollbar(body, orient="vertical", command=self._q_list.yview, style="D.Vertical.TScrollbar")
+        self._q_list.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self._q_list.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self._q_kinds.bind("<<TreeviewSelect>>", lambda e: self._quality_fill_list())
+        self._q_list.bind("<Double-1>", lambda e: self._quality_jump())
+        self._q_tip = Tooltip(self._q_list, "")
+        self._q_list.bind("<Motion>", self._quality_row_tip, add="+")
+        bar = tk.Frame(dlg, bg=C["bg_card"])
+        bar.pack(fill="x", padx=20, pady=12)
+        self._q_fix_btn = self._flat_btn(bar, "", lambda: self._quality_fix("safe"), primary=True, bg=C["accent"], pady=5)
+        self._q_fix_btn.pack(side="left")
+        Tooltip(self._q_fix_btn, t_('quality.fix_safe_tip'))
+        self._q_read_btn = self._flat_btn(bar, t_('quality.fix_reading_time'), lambda: self._quality_fix("reading"), pady=5)
+        self._q_read_btn.pack(side="left", padx=(6, 0))
+        Tooltip(self._q_read_btn, t_('quality.fix_reading_tip'))
+        self._q_short_btn = self._flat_btn(bar, t_('quality.shorten_ai'), self._shorten_with_ai, pady=5)
+        self._q_short_btn.pack(side="left", padx=(6, 0))
+        self._q_short_tip = Tooltip(self._q_short_btn, "")
+        self._q_undo_btn = self._flat_btn(bar, t_('fix_tab.undo'), self._quality_undo, pady=5)
+        self._q_undo_btn.pack(side="left", padx=(6, 0))
+        self._flat_btn(bar, t_('options.close'), dlg.destroy, pady=5).pack(side="right")
+        self._flat_btn(bar, t_('quality.save_report'), self._quality_save_report, pady=5).pack(side="right", padx=(0, 6))
+        self._q_save_btn = self._flat_btn(bar, t_('quality.save_fixed'), self._quality_save_fixed, pady=5)
+        self._q_save_btn.pack(side="right", padx=(0, 6))
+        self._quality_refresh()
+
+    def _quality_refresh(self):
+        dlg = getattr(self, "_qdlg", None)
+        if dlg is None or not dlg.winfo_exists():
+            return
+        subj, prof, qb, rep, src = self._quality_check()
+        self._q_state = {"subj": subj, "prof": prof, "qb": qb, "rep": rep, "src": src}
+        self._set_qscore(subj["kind"], rep.score)
+        C = COLORS
+        what = t_('quality.checking_translation') if subj["kind"] == "translation" else t_('quality.checking_source')
+        self._q_profile_lbl.configure(text=what + "  ·  " + t_('quality.profile_line',
+                                      profile=t_(f'quality.profile.{prof.name}'), limits=srt_quality.profile_summary(prof))
+                                      + "\n" + srt_quality.profile_source(prof).split(": http")[0])
+        s = srt_quality.score_text(rep.score)
+        if self._q_before is not None and self._q_before != rep.score:
+            s += f"   ({self._q_before} → {rep.score})"
+        self._q_score.configure(text=s, fg=C["success"] if rep.score >= 90 else C["text_bright"] if rep.score >= 75
+                                else C["warning"])
+        sub = t_('quality.counts_title', flags=len(rep.flags), blocks=rep.n_blocks)
+        if src is not None:
+            sub += "  ·  " + t_('quality.source_score', score=src.score)
+        if not rep.speech:
+            sub += "\n" + t_('quality.qc8_not_run')
+        if srt_quality.base_lang(prof.lang) not in ("en", ""):
+            sub += "\n" + t_('quality.qc6_not_run')
+        self._q_sub.configure(text=sub)
+        for w in self._q_tips.winfo_children():
+            w.destroy()
+        tk.Label(self._q_tips, text=t_('quality.tips_title'), font=FONTS["badge"], fg=C["accent"], bg=C["bg_input"],
+                 anchor="w").pack(fill="x")
+        tips = srt_quality.score_tips(qb, prof, rep, speech=self._quality_speech(),
+                                      source_blocks=to_quality_blocks(self.source_blocks) if subj["kind"] == "translation"
+                                      else None, names=self._glossary_terms(), target_lang=subj["lang"],
+                                      extra_flags=[f for f in rep.flags if f.group == "integrity"
+                                                   and f.kind not in ("wrong_script", "numbers_lost")])
+        if not tips:
+            top = rep.score >= 100 and rep.flags                   # within the grace share: nothing raises the score
+            tk.Label(self._q_tips, text=t_('quality.no_tips_top' if top else 'quality.no_tips'), font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_input"],
+                     anchor="w").pack(fill="x")
+        for action, n, gain in tips:
+            row = tk.Frame(self._q_tips, bg=C["bg_input"])
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=t_(f'quality.tip.{action}', n=n, gain=gain), font=FONTS["small"], fg=C["text"],
+                     bg=C["bg_input"], anchor="w").pack(side="left")
+            cmd = self._shorten_with_ai if action == "shorten" else (lambda a=action: self._quality_fix(a))
+            self._link(row, t_(f'quality.tip_btn.{action}'), cmd, bg=C["bg_input"], font=FONTS["small"]).pack(side="right")
+        counts = rep.counts()
+        self._q_kinds.delete(*self._q_kinds.get_children())
+        self._q_kinds.insert("", "end", iid="*", values=(t_('quality.all_checks'), len(rep.flags), ""))
+        for kind in srt_quality.KIND_GROUP:
+            if counts.get(kind):
+                self._q_kinds.insert("", "end", iid=kind, values=(srt_quality.kind_name(kind), counts[kind],
+                                                                   srt_quality.rule_text(kind, prof)))
+        _, safe_counts = srt_quality.safe_fixes(qb, prof, speech=self._quality_speech())
+        n_safe = safe_counts["rebreak"] + safe_counts["dots"] + safe_counts["reading"] + safe_counts["gaps"]
+        self._q_fix_btn.configure(text=t_('quality.fix_safe', n=n_safe), state="normal" if n_safe else "disabled")
+        fast = counts.get("too_fast", 0) + counts.get("too_short", 0)
+        self._q_read_btn.configure(state="normal" if fast else "disabled")
+        can_shorten = (subj["kind"] == "translation" and self.engine.get() == "claude" and counts.get("too_fast"))
+        self._q_short_btn.configure(state="normal" if can_shorten else "disabled")
+        self._q_short_tip.text = (t_('quality.shorten_tip') if self.engine.get() == "claude"
+                                  else t_('quality.shorten_mymemory'))
+        self._q_undo_btn.configure(state="normal" if getattr(self, "_qsnap", None) else "disabled")
+        self._q_save_btn.configure(state="normal" if getattr(self, "_qsnap", None) else "disabled")
+        self._quality_fill_list()
+
+    def _quality_fill_list(self):
+        st_ = getattr(self, "_q_state", None)
+        if not st_:
+            return
+        sel = self._q_kinds.selection()
+        kind = sel[0] if sel and sel[0] != "*" else None
+        rep, qb = st_["rep"], st_["qb"]
+        self._q_list.delete(*self._q_list.get_children())
+        self._q_rows = {}
+        for n, f in enumerate(rep.flags):
+            if kind and f.kind != kind:
+                continue
+            b = st_["subj"]["blocks"][f.index] if f.index < len(st_["subj"]["blocks"]) else {}
+            iid = f"{n}"
+            self._q_rows[iid] = f
+            self._q_list.insert("", "end", iid=iid, values=(b.get("id", f.index + 1), srt_quality.fmt_time(qb[f.index]["start"])
+                                                             if f.index < len(qb) else "", srt_quality.kind_name(f.kind),
+                                                             srt_quality.flag_detail(f)))
+
+    def _quality_row_tip(self, event):
+        iid = self._q_list.identify_row(event.y)
+        f = getattr(self, "_q_rows", {}).get(iid)
+        self._q_tip.text = srt_quality.rule_text(f.kind, self._q_state["prof"]) if f else ""
+
+    def _quality_selected_blocks(self):
+        return {self._q_rows[i].index for i in self._q_list.selection() if i in getattr(self, "_q_rows", {})} or None
+
+    def _quality_jump(self):
+        sel = self._q_list.selection()
+        f = self._q_rows.get(sel[0]) if sel else None
+        if f is None:
+            return
+        self._select_table_tab()
+        self._filter.set("all")
+        self._fill_table()
+        if self.tree.exists(str(f.index)):
+            self.tree.selection_set(str(f.index))
+            self.tree.see(str(f.index))
+
+    def _quality_fix(self, action: str):
+        """Fix safe ones / one tip: changes only the app's copy (Undo goes back; Save fixed copy… writes a .bak)."""
+        st_ = getattr(self, "_q_state", None)
+        if not st_ or self.is_translating:
+            return
+        qb, prof = st_["qb"], st_["prof"]
+        speech = self._quality_speech()
+        only = self._quality_selected_blocks() if action == "reading" else None
+        if action == "safe":
+            new, _counts = srt_quality.safe_fixes(qb, prof, speech=speech)
+        elif action == "reading":
+            ends, fixed, still = srt_quality.fix_reading_time(qb, prof, only=only, speech=speech)
+            new = srt_quality.apply_changes(qb, ends=ends)
+            self._log(t_('quality.reading_fixed', fixed=fixed, still=still), "info")
+        elif action == "gaps":
+            new = srt_quality.apply_changes(qb, ends=srt_quality.close_gaps(qb, prof))
+        elif action == "dots":
+            new = srt_quality.apply_changes(qb, texts=srt_quality.fix_dots(qb))
+        elif action == "rebreak":
+            new = srt_quality.apply_changes(qb, texts=srt_quality.rebreak_all(qb, prof))
+        else:
+            return
+        self._quality_apply(new, st_)
+
+    def _quality_apply(self, new: list, st_: dict):
+        subj = st_["subj"]
+        old_blocks = subj["blocks"]
+        changed = []
+        out = []
+        for i, (b, q, n) in enumerate(zip(old_blocks, st_["qb"], new)):
+            nb = b
+            if n["end"] != q["end"] or n["lines"] != q["lines"]:
+                nb = dict(b, timestamp=make_timestamp(n["start"], n["end"]) if n["end"] != q["end"] else b["timestamp"],
+                          text_lines=list(n["lines"]), _qfixed=True)
+                changed.append(i)
+            out.append(nb)
+        if not changed:
+            self.status_text.set(t_('quality.nothing_to_fix'))
+            return
+        if getattr(self, "_qsnap", None) is None:
+            self._qsnap = {"kind": subj["kind"], "source": self.source_blocks,
+                           "translated": list(self.translated_blocks), "tr_lines": dict(self._tr_lines)}
+        self._q_before = st_["rep"].score if self._q_before is None else self._q_before
+        if subj["kind"] == "translation":
+            it = iter(out)
+            self.translated_blocks = [b if b.get("_notice") else next(it) for b in self.translated_blocks]
+            for i in changed:
+                self._tr_lines[i] = list(out[i]["text_lines"])
+        else:
+            self.source_blocks = out
+            if self.doc is not None:
+                self.doc.blocks = out
+        self._log(t_('quality.fixed_n', n=len(changed)), "success")
+        self.status_text.set(t_('quality.fixed_status', n=len(changed)))
+        self._fill_table()
+        self._update_stats()
+        self._quality_refresh()
+
+    def _drop_quality_undo(self):
+        """Another change (a translation run, a sync, Fix all or their Undo) makes the quality Undo and the score
+        chip stale: both are dropped, so Undo can never put back an older state over newer work."""
+        changed = getattr(self, "_qsnap", None) is not None or getattr(self, "_qscore", None) is not None
+        self._qsnap = None
+        self._q_before = None
+        self._qscore = None
+        if changed and self.source_blocks:
+            self._update_file_info()
+
+    def _quality_undo(self):
+        snap = getattr(self, "_qsnap", None)
+        if snap is None:
+            return
+        self.source_blocks = snap["source"]
+        if self.doc is not None:
+            self.doc.blocks = snap["source"]
+        self.translated_blocks, self._tr_lines = snap["translated"], snap["tr_lines"]
+        self._qsnap = None
+        self._q_before = None
+        self._log(t_('quality.undone'), "info")
+        self._fill_table()
+        self._update_stats()
+        self._quality_refresh()
+
+    def _quality_save_fixed(self):
+        """Save the fixed subtitle: the translation over its output file, or the source with a Save dialog; an
+        existing file gets a .bak first (decision 6)."""
+        snap = getattr(self, "_qsnap", None)
+        if snap is None or self.doc is None:
+            return
+        tr = snap["kind"] == "translation"
+        blocks = self.translated_blocks if tr else self.source_blocks
+        default = Path(self.output_path) if tr and self.output_path else Path(self.input_path)
+        out = filedialog.asksaveasfilename(title=t_('quality.save_fixed'), initialfile=default.name,
+                                           initialdir=str(default.parent), defaultextension=default.suffix,
+                                           filetypes=OPEN_FILETYPES, parent=self._qdlg)
+        if not out:
+            return
+        try:
+            bak = write_backup(out) if Path(out).exists() else None
+            fmt = ("srt" if out.lower().endswith(".srt") else "same") if tr else "same"
+            rtl = (self.rtl_method.get() if tr and self.rtl_on.get() and self.target_lang.get() in RTL_LANGS
+                   else "off")                                         # RT1, as the run's own write
+            text = render_subtitle(self.doc, apply_rtl(blocks, rtl) if rtl != "off" else blocks, fmt)
+            enc, note = output_encoding_for(self.output_enc.get(), self.doc.encoding, text,
+                                            fmt == "srt" or self.doc.is_srt)
+            write_subtitle_text(text, out, enc)
+        except Exception as e:
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), t_('save_track_as.could_not_save_out_e', out=out, e=e),
+                                 parent=self._qdlg)
+            return
+        if note:
+            self._log(note, "warn")
+        self._log(t_('quality.saved_fixed', out=out) + (t_('sync_save_copy.backup_p0', p0=bak.name) if bak else ""),
+                  "success")
+        self.status_text.set(t_('quality.saved_fixed_status', p0=Path(out).name))
+        self._last_saved = out
+
+    def _quality_save_report(self):
+        st_ = getattr(self, "_q_state", None)
+        if not st_:
+            return
+        base = Path(self.output_path if st_["subj"]["kind"] == "translation" and self.output_path else self.input_path)
+        out = filedialog.asksaveasfilename(title=t_('quality.save_report'), initialfile=base.stem + ".quality.txt",
+                                           initialdir=str(base.parent), defaultextension=".txt",
+                                           filetypes=[(t_('quality.text_files'), "*.txt")], parent=self._qdlg)
+        if not out:
+            return
+        text = srt_quality.report_text(st_["rep"], st_["qb"], base.name,
+                                       st_["src"].score if st_["src"] is not None else None)
+        try:
+            Path(out).write_text(text, encoding="utf-8")
+        except Exception as e:
+            messagebox.showerror(t_('save_glossary_sidecar.save_failed'), str(e), parent=self._qdlg)
+            return
+        self._log(t_('quality.report_saved', out=out), "success")
+
+    # SHORTEN WITH AI (v0.10.2 · RS4; approved mock-up 3) ───────────────────────────────────
+    def _shorten_candidates(self) -> list:
+        st_ = getattr(self, "_q_state", None)
+        if not st_ or st_["subj"]["kind"] != "translation":
+            return []
+        refused = {i for i, k, _ in (self.qc_issues or []) if k == "refused"}       # RF1 blocks are never offered
+        prof = st_["prof"]
+        items = []
+        tb = st_["subj"]["blocks"]
+        for f in st_["rep"].flags:
+            if f.kind != "too_fast" or f.index in refused:
+                continue
+            i = f.index
+            q = st_["qb"][i]
+            sec = (q["end"] - q["start"]) / 1000
+            cap = int(min(sec * prof.cps, prof.max_lines * prof.max_chars))
+            ctx = lambda a, z: [" ".join(visible_text(x).strip() for x in tb[j]["text_lines"] if x.strip())   # noqa: E731
+                                for j in range(max(0, a), min(len(tb), z))]
+            items.append({"index": i, "key": block_key(len(items) + 1), "src_lines": self.source_blocks[i]["text_lines"],
+                          "lines": list(tb[i]["text_lines"]), "sec": sec, "cap": cap,
+                          "before": ctx(i - 3, i), "after": ctx(i + 1, i + 4)})
+        return items
+
+    def _shorten_with_ai(self):
+        """RS4: cost first, then one request per too-fast block, then the review list (only ticked rows change)."""
+        if self.engine.get() != "claude":
+            messagebox.showinfo(t_('quality.shorten_ai'), t_('quality.shorten_mymemory'), parent=self._qdlg)
+            return
+        if not self._api_key.strip():
+            messagebox.showwarning(t_('auto_detect_names.api_key'), t_('rs4.needs_key'), parent=self._qdlg)
+            return
+        items = self._shorten_candidates()
+        if not items:
+            self.status_text.set(t_('rs4.nothing'))
+            return
+        model_id = self.claude_model.get()
+        model_info = self.catalog.model(model_id)
+        price = self.catalog.price(model_id)
+        src = _LANG_LABEL.get(self.source_lang.get(), self.source_lang.get())
+        tgt = _LANG_LABEL.get(self.target_lang.get(), self.target_lang.get())
+        glossary, notes = self._glossary_terms(), self._notes_text()
+        chars = sum(len(s) + len(u) for s, u in (build_shorten_request(it, src, tgt, glossary, notes) for it in items))
+        tin, tout = chars / 3.5, sum(len(" ".join(it["lines"])) for it in items) / 3.5 + 30 * len(items)
+        est = None if price["input"] is None else (tin * price["input"] + tout * price["output"]) / 1e6
+        if not messagebox.askokcancel(t_('quality.shorten_ai'), t_('rs4.confirm', n=len(items),
+                                      model=model_info.get("display_name", model_id),
+                                      cost=f"~{format_usd(est)}" if est is not None else t_('cost.price_unknown')),
+                                      parent=self._qdlg):
+            return
+        usage = UsageTotals()
+        self._rs4_cancel = False
+        prog = self._dialog(t_('quality.shorten_ai'), 420, 130)
+        prog.transient(self._qdlg)
+        lbl = tk.Label(prog, text=t_('rs4.working', done=0, n=len(items)), font=FONTS["small"], fg=COLORS["text"],
+                       bg=COLORS["bg_card"])
+        lbl.pack(pady=(18, 8))
+        self._flat_btn(prog, t_('auto_panel.cancel'), lambda: setattr(self, "_rs4_cancel", True)).pack()
+        self._job_start("shorten", self.TAB_TRANSLATE)
+        api_key = self._api_key.strip()
+        results = {}
+        n_workers = self._int(self.workers, 5, 1, 8)
+
+        def work():
+            client = _anthropic().Anthropic(api_key=api_key, max_retries=2, timeout=120)
+            done = [0]
+
+            def one(it):
+                if self._rs4_cancel:
+                    return
+                try:
+                    results[it["index"]] = claude_shorten_block(client, it, src, tgt, model_info, glossary, usage, notes)
+                except Exception as e:
+                    results[it["index"]] = {"error": _err(e)}
+                done[0] += 1
+                self._post(lambda d=done[0]: prog.winfo_exists() and lbl.configure(text=t_('rs4.working', done=d, n=len(items))))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
+                list(ex.map(one, items))
+            self._post(lambda: self._shorten_done(items, results, usage, price, model_id, prog))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _shorten_done(self, items, results, usage, price, model_id, prog):
+        self._job_end("shorten", ok=True)
+        if prog.winfo_exists():
+            prog.destroy()
+        cost = self.cost_ledger.add("shorten", model_id, usage, price)
+        self._log(t_('rs4.done_log', got=sum(1 for r in results.values() if "lines" in r), n=len(items),
+                     declined=sum(1 for r in results.values() if r.get("declined")),
+                     cost=format_usd(cost) if cost is not None else t_('cost.price_unknown')),
+                  "info" if not self._rs4_cancel else "warn")
+        rows = [(it, results.get(it["index"])) for it in items if results.get(it["index"])]
+        if rows:
+            self._show_shorten_review(rows)
+
+    def _show_shorten_review(self, rows):
+        """The review list: source, current, shorter, CPS before → after, a tick per row (all on)."""
+        C = COLORS
+        st_ = self._q_state
+        prof = st_["prof"]
+        dlg = self._dialog(t_('rs4.review_title'), 1040, 560)
+        self._rs4_dlg = dlg
+        tk.Label(dlg, text=t_('rs4.review_head'), font=FONTS["small"], fg=C["text"], bg=C["bg_card"], anchor="w",
+                 justify="left").pack(fill="x", padx=20, pady=(14, 6))
+        cols = (("on", 34, "✓"), ("num", 50, "#"), ("src", 250, t_('rs4.col_source')), ("cur", 250, t_('rs4.col_current')),
+                ("new", 250, t_('rs4.col_shorter')), ("cps", 110, t_('rs4.col_cps')))
+        tv = ttk.Treeview(dlg, columns=[c for c, _, _ in cols], show="headings", style="Subs.Treeview", selectmode="browse")
+        for c, w, txt in cols:
+            tv.heading(c, text=txt, anchor="w")
+            tv.column(c, width=self.px(w), stretch=c in ("src", "cur", "new"), anchor="center" if c == "on" else "w")
+        tv.tag_configure("over", foreground=C["warning"])
+        tv.tag_configure("off", foreground=C["text_dim"])
+        tv.pack(fill="both", expand=True, padx=20)
+        self._rs4_rows = {}
+
+        def cps(lines, it):
+            return srt_quality.chars(lines) / it["sec"] if it["sec"] else 0
+
+        def render(iid):
+            it, res, on, lines = self._rs4_rows[iid]
+            if lines is None:
+                why = t_('rs4.declined') if res.get("declined") else res.get("error", "")
+                vals = ("", it["index"] + 1, " / ".join(it["src_lines"]), " / ".join(it["lines"]), why,
+                        f"{cps(it['lines'], it):.0f}")
+                tv.item(iid, values=vals, tags=("off",))
+                return
+            after = cps(lines, it)
+            vals = ("☑" if on else "☐", it["index"] + 1, " / ".join(it["src_lines"]), " / ".join(it["lines"]),
+                    " / ".join(lines), f"{cps(it['lines'], it):.0f} → {after:.0f}")
+            tv.item(iid, values=vals, tags=("over",) if after > prof.cps else ())
+        for n, (it, res) in enumerate(rows):
+            iid = str(n)
+            tv.insert("", "end", iid=iid)
+            self._rs4_rows[iid] = [it, res, "lines" in res, list(res["lines"]) if "lines" in res else None]
+            render(iid)
+
+        def toggle(event):
+            iid = tv.identify_row(event.y)
+            if iid and tv.identify_column(event.x) == "#1" and self._rs4_rows[iid][3] is not None:
+                self._rs4_rows[iid][2] = not self._rs4_rows[iid][2]
+                render(iid)
+        tv.bind("<Button-1>", toggle, add="+")
+
+        def edit(_e=None):
+            sel = tv.selection()
+            if not sel or self._rs4_rows[sel[0]][3] is None:
+                return
+            iid = sel[0]
+            it = self._rs4_rows[iid][0]
+            ed = self._dialog(t_('rs4.edit_title'), 520, 230)
+            ed.transient(dlg)
+            txt = tk.Text(ed, height=4, font=FONTS["small"], bg=C["bg_input"], fg=C["text"], insertbackground=C["text"],
+                          relief="flat", highlightbackground=C["border"], highlightthickness=1, wrap="none")
+            txt.pack(fill="both", expand=True, padx=16, pady=(14, 4))
+            txt.insert("1.0", "\n".join(self._rs4_rows[iid][3]))
+            info = tk.Label(ed, text="", font=FONTS["tiny"], fg=C["text_dim"], bg=C["bg_card"], anchor="w")
+            info.pack(fill="x", padx=16)
+
+            def upd(_e=None):
+                lines = txt.get("1.0", "end-1c").split("\n")
+                info.configure(text=t_('rs4.edit_info', cps=round(cps(lines, it)), limit=prof.cps, n=len(it["lines"])))
+            txt.bind("<KeyRelease>", upd)
+            upd()
+
+            def ok():
+                lines = txt.get("1.0", "end-1c").split("\n")
+                if len(lines) != len(it["lines"]):
+                    lines = rewrap(lines, len(it["lines"]))
+                self._rs4_rows[iid][3] = lines
+                self._rs4_rows[iid][2] = True
+                render(iid)
+                ed.destroy()
+            self._flat_btn(ed, t_('rs4.ok'), ok, primary=True).pack(pady=10)
+        tv.bind("<Double-1>", edit)
+        bar = tk.Frame(dlg, bg=C["bg_card"])
+        bar.pack(fill="x", padx=20, pady=12)
+
+        def accept():
+            texts = {r[0]["index"]: r[3] for r in self._rs4_rows.values() if r[2] and r[3] is not None}
+            dlg.destroy()
+            if texts:
+                self._quality_apply(srt_quality.apply_changes(self._q_state["qb"], texts=texts), self._q_state)
+        self._rs4_accept = accept
+        self._flat_btn(bar, t_('rs4.accept'), accept, primary=True, pady=5).pack(side="left")
+        self._flat_btn(bar, t_('rs4.edit'), edit, pady=5).pack(side="left", padx=(6, 0))
+        self._flat_btn(bar, t_('rs4.reject'), dlg.destroy, pady=5).pack(side="right")
+
+    # v0.10.2 (RS1): quality profile and the reading-speed figures ────────────────────────────
+    def _qprofile(self, lang: str = None):
+        """The quality profile (Settings → Quality) with the limits of `lang` (Streaming follows its guide)."""
+        var = getattr(self, "quality_profile", None)
+        return srt_quality.profile_for(var.get() if var is not None else "streaming",
+                                       lang if lang is not None else self.target_lang.get(),
+                                       getattr(self, "_quality_custom", {}))
+
+    def _quality_row(self) -> str:
+        """QS1 in the finish message: 'Quality 86 · Good · Source 91' (the same check as the report)."""
+        try:
+            subj, _prof, _qb, rep, src = self._quality_check()
+        except Exception as e:
+            self._log(t_('rs1.check_failed', e=e), "warn")
+            return ""
+        if subj["kind"] != "translation":
+            return ""
+        self._set_qscore("translation", rep.score)
+        return srt_quality.score_text(rep.score) + ("  ·  " + t_('quality.source_score', score=src.score)
+                                                    if src is not None else "") + "  ·  " + t_('qs1.see_report')
+
+    def _reading_row(self) -> str:
+        """The end-of-run reading-speed line: the translation's too-fast blocks and the source's share."""
+        if not self.translated_blocks or not self.source_blocks:
+            return ""
+        try:
+            prof = self._qprofile(self.target_lang.get())
+            tr = srt_quality.check(to_quality_blocks(self.translated_blocks), prof)
+            src = srt_quality.check(to_quality_blocks(self.source_blocks), prof)
+            return reading_summary(tr, prof, src)
+        except Exception as e:
+            self._log(t_('rs1.check_failed', e=e), "warn")
+            return ""
+
     def _show_finished(self, result: dict):
         path = result.get("saved_path", "")
         n_flag = result.get("flagged", 0)
@@ -9457,6 +11022,12 @@ class App(tk.Tk):
             listing = "\n".join(f"#{r['id']}   {r['time']}   “{r['text']}”" for r in refused[:6])
             more = t_('finished.and_p0_more_flagged', p0=len(refused) - 6) if len(refused) > 6 else ""
             rows.append((t_('finished.kept_in_src', src=src), t_('finished.p0_line_s_the_model_declined', p0=len(refused), listing=listing, more=more), COLORS["warning"]))
+        rs = self._reading_row()                                   # v0.10.2 (RS1)
+        if rs:
+            rows.append((t_('rs1.reading_speed'), rs, COLORS["text"]))
+        qrow = self._quality_row()                                 # v0.10.2 (QS1)
+        if qrow:
+            rows.append((t_('qs1.quality'), qrow, COLORS["text"]))
         rows += self._cost_rows(result)
         buttons = [(t_('statusbar.open_folder'), lambda: self._open_folder(path), False)]
         if n_flag:
@@ -9600,13 +11171,28 @@ def _prepare_probe_root(root):
 
 
 def main():
+    files = [a for a in sys.argv[1:] if not a.startswith("-")]
+    si = SingleInstance()                                    # v0.10.2 (AF5): one window per profile
+    folder = instance_folder()
+    if si.already:
+        post_to_inbox(folder, files)
+        for _try in range(10):                               # the first one may still be starting
+            if bring_window_forward(folder):
+                si.release()
+                return                                       # the running window opens the files
+            time.sleep(0.5)
+        take_inbox(folder)                                   # no window answered (a crash left the mutex?)
     _set_dpi_awareness()
     root_probe = tk.Tk()
     root_probe.withdraw()
     _prepare_probe_root(root_probe)
     missing = ensure_dependencies(root_probe)
     root_probe.destroy()
+    install_error_hooks()                                   # v0.10.2 (AF4)
     app = App()
+    app._attach_instance(si, folder)
+    if files:
+        app.after(400, lambda: app._open_paths(files))
     if missing:
         app._log(t_('main.missing_packages_p0_install_with_python', p0=', '.join(missing), p1=' '.join(missing)), "warn")
     app.mainloop()

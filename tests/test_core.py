@@ -1122,7 +1122,7 @@ def _client(fail_for):
             if err:
                 raise err
             out = [{"k": m.group(1), "lines": ["PT " + l for l in m.group(2).split("\n")]}
-                   for m in re.finditer(r"\[([a-z]\d\d)\]\n(.*?)(?=\n\n\[|\Z)",
+                   for m in re.finditer(r"\[([a-z]\d\d)\][^\n]*\n(.*?)(?=\n\n\[|\Z)",
                                         user.split("SUBTITLES:\n\n", 1)[-1], re.S)]
             return types.SimpleNamespace(stop_reason="end_turn", usage=_FakeUsage(),
                                          content=[types.SimpleNamespace(type="text",
@@ -1324,7 +1324,8 @@ def test_x12_sides_have_their_own_cursor(gui_app):
 def test_x5_help_menu_and_about(gui_app, monkeypatch):
     m = gui_app._help_menu
     labels = [m.entrycget(i, "label") for i in range(m.index("end") + 1) if m.type(i) == "command"]
-    assert labels == ["Help", "Translation engines", "Check for updates…", "About SRT Studio"]
+    assert labels == ["Help", "Translation engines", "Check for updates…", "Open logs folder",   # AF4
+                      "About SRT Studio"]
     opened = []
     monkeypatch.setattr(st.webbrowser, "open", lambda url: opened.append(url) or False)
     gui_app._show_about()
@@ -1545,7 +1546,7 @@ def test_s2_check_on_load_fix_it_and_folder(gui_app, tmp_path):
     app._open_sync_tab()
     assert app._sync_method == "auto_sub"
     assert app._sv_btn.cget("text") == "Fix it: shift −2.500 s" and app._sv_btn.winfo_manager() == "grid"
-    assert app._facts["offset"].cget("text") == "+2.500 s" and app._facts["match"].cget("text").endswith("→ 1.00")
+    assert app._facts["offset"].cget("text") == "+2.500 s" and app._facts["match"].cget("text").endswith("→ 100.0%")   # PC1: %
     vals = [app._sync_tree.item(i, "values") for i in app._sync_tree.get_children()]
     assert any(v[4] for v in vals if len(v) > 4)                           # the reference line next to each line
     app._sv_btn.invoke()                                                   # Fix it
@@ -1576,7 +1577,7 @@ def test_help_mentions_v0100():
                  "Try it", "Undo sync", "Save synced copy", "Sync report", "To another", "Check sync",
                  "Check on load", "SYNC CHECK", "Check a folder", "Cannot tell", "Different cut", "Fix it",
                  "Confidence", ".bak", "Video tools", "FFmpeg", "LGPL", "VIDEO TOOLS", "To the video",
-                 "centre channel", "Reference", "Track in a", "From video", "OCR", "never changed"):
+                 "centre channel", "Reference", "Sub from video", "From video", "OCR", "never changed"):  # UX1 name
         assert text.lower() in st.HELP_TEXT.lower(), text
 
 
@@ -2194,7 +2195,7 @@ def _refusing(refuse):
             if refuse(user, len(calls)):
                 return types.SimpleNamespace(stop_reason="refusal", usage=_FakeUsage(), content=[])
             out = [{"k": m.group(1), "lines": ["PT " + l for l in m.group(2).split("\n")]}
-                   for m in re.finditer(r"\[([a-z]\d\d)\]\n(.*?)(?=\n\n\[|\Z)",
+                   for m in re.finditer(r"\[([a-z]\d\d)\][^\n]*\n(.*?)(?=\n\n\[|\Z)",
                                         user.split("SUBTITLES:\n\n", 1)[-1], re.S)]
             return types.SimpleNamespace(stop_reason="end_turn", usage=_FakeUsage(),
                                          content=[types.SimpleNamespace(type="text", text=json.dumps({"blocks": out}))])
@@ -2240,7 +2241,8 @@ def test_rf1_worker_keeps_the_block_and_goes_on(tmp_path, monkeypatch):
     assert result["ok"] and out.exists() and not result.get("failed")
     assert [r["id"] for r in result["refused"]] == ["6"] and result["refused"][0]["text"] == "Line number 6 here"
     assert result["kept"] == []                                   # refused ≠ failed batch
-    assert sum("Line number 6 here" in u for u in cls.calls) == 4  # first + resend + half + single; no QC resend
+    # first + resend + half + single; no QC resend (v0.10.2 RS6: a neighbour batch may show it as context only)
+    assert sum("Line number 6 here" in u.split("SUBTITLES:")[-1] for u in cls.calls) == 4
     assert not any("attempt" in m for _, m in app.logs)           # do_batch never retried it
     assert "kept in the original" in st.finish_summary(result)[1]
     assert "Line number 6 here" in out.read_text(encoding="utf-8-sig")
@@ -2623,3 +2625,23 @@ def test_ly1_stats_on_test_media_are_plausible():
     assert s["blocks"] == len(doc.blocks) == 1316
     assert 90 * 60_000 < s["length_ms"] < 110 * 60_000
     assert 8 < s["avg_cps"] < 20 and 0 < s["longest_line"] <= 60 and s["words"] > 5000
+
+
+def test_af4_run_log_has_no_subtitle_text_and_no_key(tmp_path, monkeypatch):
+    """v0.10.2 (AF4): a fake-client run writes a run log as it goes; a failed run still leaves one."""
+    monkeypatch.setenv(st.ENV_LOGS, str(tmp_path / "logs"))
+    real = st.App._worker
+
+    def with_log(app, blocks, sample, glossary, run):
+        run["run_log"] = (True, False)
+        return real(app, blocks, sample, glossary, run)
+    monkeypatch.setattr(st.App, "_worker", with_log)
+    result, out, app, _ = _run_worker(tmp_path, monkeypatch, _client(lambda u: None))
+    assert result["ok"] and out.exists()
+    logs = sorted((tmp_path / "logs" / "runs").glob("*.log"))
+    text = logs[-1].read_text(encoding="utf-8")
+    assert "start " in text and "batch n=1" in text and "qc " in text and "end status=ok" in text
+    assert "Line number" not in text and "PT " not in text and "sk-ant-test" not in text
+    result, out2, app, _ = _run_worker(tmp_path, monkeypatch, _client(lambda u: _HTTPErr(401, "invalid x-api-key")))
+    logs = sorted((tmp_path / "logs" / "runs").glob("*.log"))
+    assert len(logs) == 2 and any("end status=failed reason=key" in p.read_text(encoding="utf-8") for p in logs)

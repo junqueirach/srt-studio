@@ -4,3 +4,8 @@ import os
 
 os.environ.setdefault("SRT_STUDIO_UI_LANG", "en")
 os.environ.setdefault("SRT_STUDIO_NUMBER_MARKS", ".,")
+
+# v0.10.2 (AF4): the error log and run logs of a test run go to a temp folder, never to ~/.srt_studio/logs
+import tempfile  # noqa: E402
+
+os.environ.setdefault("SRT_STUDIO_LOGS_DIR", tempfile.mkdtemp(prefix="srt_studio_test_logs_"))

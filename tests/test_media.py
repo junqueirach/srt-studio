@@ -26,17 +26,53 @@ def _fake_pair(folder):
 
 
 def test_find_order_settings_then_downloaded_then_path(tmp_path):
+    ok = dict(check=lambda p: True, live=[], globs=[])          # fakes do not run; no live PATH, no known folders
     s, d, p = _fake_pair(tmp_path / "set"), _fake_pair(tmp_path / "tools"), _fake_pair(tmp_path / "onpath")
     env = os.pathsep.join([str(tmp_path / "nothing"), str(p)])
-    assert sm.find_ffmpeg(str(s), d, env)["source"] == "settings"
-    assert sm.find_ffmpeg(str(s / f"ffmpeg{EXE}"), d, env)["ffmpeg"] == str(s / f"ffmpeg{EXE}")
-    assert sm.find_ffmpeg("", d, env)["source"] == "downloaded"
-    assert sm.find_ffmpeg(str(tmp_path / "missing"), tmp_path / "none", env)["source"] == "path"
-    assert sm.find_ffmpeg("", tmp_path / "none", str(tmp_path / "nothing")) is None
+    assert sm.find_ffmpeg(str(s), d, env, **ok)["source"] == "settings"
+    assert sm.find_ffmpeg(str(s / f"ffmpeg{EXE}"), d, env, **ok)["ffmpeg"] == str(s / f"ffmpeg{EXE}")
+    assert sm.find_ffmpeg("", d, env, **ok)["source"] == "downloaded"
+    assert sm.find_ffmpeg(str(tmp_path / "missing"), tmp_path / "none", env, **ok)["source"] == "path"
+    assert sm.find_ffmpeg("", tmp_path / "none", str(tmp_path / "nothing"), **ok) is None
     (s / f"ffprobe{EXE}").unlink()                                       # ffmpeg alone is not enough
-    assert sm.find_ffmpeg(str(s), tmp_path / "none", "") is None
+    assert sm.find_ffmpeg(str(s), tmp_path / "none", "", **ok) is None
     _fake_pair(tmp_path / "tools2" / "bin")
-    assert sm.find_ffmpeg("", tmp_path / "tools2", "")["source"] == "downloaded"
+    assert sm.find_ffmpeg("", tmp_path / "tools2", "", **ok)["source"] == "downloaded"
+
+
+def test_af1_setting_folder_bin_registry_known_and_scan(tmp_path):
+    """v0.10.2 (AF1): a settings folder's bin, the live registry PATH, the known folders, the scan; every step
+    with fakes, and the "not found" case with the live PATH and the globs patched."""
+    yes = lambda p: True                                                 # noqa: E731
+    _fake_pair(tmp_path / "chosen" / "bin")
+    assert sm.find_ffmpeg(str(tmp_path / "chosen"), tmp_path / "none", "", check=yes)["source"] == "settings"
+    reg = _fake_pair(tmp_path / "TranscriptLab Home" / "bin")
+    r = sm.find_ffmpeg("", tmp_path / "none", "", live=[str(reg)], globs=[], check=yes)
+    assert r["source"] == "registry" and r["ffmpeg"].startswith(str(reg))
+    _fake_pair(tmp_path / "Downloads" / "ffmpeg-8.0-full_build" / "bin")
+    r = sm.find_ffmpeg("", tmp_path / "none", "", live=[], globs=[str(tmp_path / "Downloads" / "ffmpeg*" / "bin")],
+                       check=yes)
+    assert r["source"] == "known"
+    assert sm.find_ffmpeg("", tmp_path / "none", "", live=[], globs=[], check=yes) is None       # not found
+    deep = _fake_pair(tmp_path / "scan" / "a" / "b" / "ffmpeg" / "bin")
+    assert sm.scan_for_ffmpeg([str(tmp_path / "scan")]) == [str(deep)]
+
+
+def test_af1_every_candidate_must_run(tmp_path, monkeypatch):
+    bad, good = _fake_pair(tmp_path / "bad"), _fake_pair(tmp_path / "good")
+    env = os.pathsep.join([str(bad), str(good)])
+    r = sm.find_ffmpeg("", tmp_path / "none", env, check=lambda p: str(good) in p)
+    assert r["ffmpeg"].startswith(str(good))                             # the one that does not run is skipped
+    calls = []
+
+    def fake_run(cmd, timeout=60, **k):
+        calls.append(cmd[0])
+        return 0, b"ffmpeg version n8.1", ""
+    monkeypatch.setattr(sm, "run", fake_run)
+    sm._WORKS_CACHE.clear()
+    f = str(good / f"ffmpeg{EXE}")
+    assert sm.ffmpeg_works(f) and sm.ffmpeg_works(f) and calls == [f]   # cached
+    assert not sm.ffmpeg_works(str(tmp_path / "missing.exe"))
 
 
 def _zip_bytes():

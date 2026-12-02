@@ -25,7 +25,10 @@ INCLUDE_TABLES = {"APP_TAGLINE", "APP_FEATURES", "REQUIRED_PACKAGES", "CODEPAGE_
                   "PROBLEM_LABELS", "PROBLEM_SHORT", "STAT_TILES", "BATCH_OPTIONS", "WORKER_OPTIONS",
                   "OUTPUT_FORMATS", "OUTPUT_ENCODINGS", "ENGINES"}
 EXCLUDE_FUNCS = {"build_system_prompt", "claude_translate_batch", "extract_names", "parse_pricing_markdown",
-                 "translate_free", "check_latest_release", "log_source", "main", "_reading_profile"}
+                 "translate_free", "check_latest_release", "log_source", "main", "_reading_profile",
+                 "build_shorten_request",                    # v0.10.2 RS4: a prompt (never translated)
+                 "live_path_dirs",                           # v0.10.2 AF1: a registry key name
+                 "new_exe"}                                  # v0.10.2 AF3: file names
 EXCLUDE_VALUE = re.compile(r"^(Segoe UI|Consolas|Claude (Haiku|Sonnet|Opus|Fable)|Claude \(Anthropic\)$|SRT$|"
                            r"SRT Studio$|MyMemory$|FFmpeg$|\*\.|ffmpeg\.exe ffmpeg$)")   # file-dialog patterns stay
 NOT_IN_CALLS = {"print", "open", "compile", "search", "match", "sub", "findall", "fullmatch", "split", "startswith",

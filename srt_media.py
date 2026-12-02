@@ -50,25 +50,141 @@ def _pair_in(folder: Path):
     return (str(f), str(p)) if f.is_file() and p.is_file() else None
 
 
-def find_ffmpeg(setting: str = "", tools_dir: Path = None, path_env: str = None) -> dict:
-    """{"ffmpeg", "ffprobe", "source": "settings" | "downloaded" | "path"} or None.
-    setting may be ffmpeg.exe itself or its folder; ffprobe must sit next to it."""
+# v0.10.2 (AF1 / X1): found like the other apps of the family (RadioSave 0.4): the live PATH from the registry
+# (a fresh install, or TranscriptLab's shared <Home>\bin, shows without a restart), the known install folders and
+# an optional scan. Every candidate must run (ffmpeg -version), and the answers are cached.
+FFMPEG_GLOBS_WIN = [
+    r"%LOCALAPPDATA%\Microsoft\WinGet\Links",
+    r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*[Ff][Ff]mpeg*\*\bin",
+    r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\*[Ff][Ff]mpeg*\bin",
+    r"%PROGRAMFILES%\WinGet\Links",
+    r"%USERPROFILE%\scoop\shims",
+    r"%USERPROFILE%\scoop\apps\ffmpeg*\current\bin",
+    r"%ProgramData%\chocolatey\bin",
+    r"%ProgramFiles%\ffmpeg*\bin",
+    r"%LOCALAPPDATA%\Programs\ffmpeg*\bin",
+    r"C:\ffmpeg\bin",
+    r"C:\ffmpeg*\bin",
+    r"%USERPROFILE%\Downloads\ffmpeg*\bin",
+    r"%USERPROFILE%\Downloads\ffmpeg*\*\bin",
+]
+FFMPEG_GLOBS_POSIX = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "~/.local/bin"]
+SCAN_ROOTS_WIN = [r"%LOCALAPPDATA%\Microsoft\WinGet\Packages", r"%USERPROFILE%\scoop\apps",
+                  r"%ProgramData%\chocolatey\lib", r"%USERPROFILE%\Downloads", r"%LOCALAPPDATA%\Programs"]
+_WORKS_CACHE = {}
+
+
+def ffmpeg_works(path: str) -> bool:
+    """ffmpeg -version runs and says so (cached per file, size and time)."""
+    try:
+        st_ = os.stat(path)
+    except OSError:
+        return False
+    key = (os.path.normcase(os.path.abspath(path)), st_.st_size, int(st_.st_mtime))
+    if key not in _WORKS_CACHE:
+        try:
+            rc, out, _err = run([path, "-hide_banner", "-version"], timeout=20)
+            _WORKS_CACHE[key] = rc == 0 and b"ffmpeg version" in out.lower()
+        except Exception:
+            _WORKS_CACHE[key] = False
+    return _WORKS_CACHE[key]
+
+
+def live_path_dirs() -> list:
+    """PATH as the registry has it now (user, then machine), after the process's own PATH."""
+    dirs = []
+    if os.name == "nt":
+        try:
+            import winreg
+            for hive, key in ((winreg.HKEY_CURRENT_USER, r"Environment"),
+                              (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+                try:
+                    with winreg.OpenKey(hive, key) as k:
+                        val, _t = winreg.QueryValueEx(k, "Path")
+                    dirs += [d for d in str(val).split(os.pathsep) if d.strip()]
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+    return [os.path.expandvars(d).strip().strip('"') for d in dirs]
+
+
+def _glob_dirs(patterns) -> list:
+    import glob
+    out = []
+    for pat in patterns:
+        pat = os.path.expanduser(os.path.expandvars(pat))
+        out += sorted(glob.glob(pat)) if any(c in pat for c in "*?[") else [pat]
+    return out
+
+
+def scan_for_ffmpeg(roots=None, depth: int = 5) -> list:
+    """Search again: folders under the usual download / package roots that hold ffmpeg (5 levels deep)."""
+    found = []
+    for root in _glob_dirs(roots if roots is not None else (SCAN_ROOTS_WIN if os.name == "nt" else [])):
+        base = root.rstrip(os.sep).count(os.sep)
+        for cur, subdirs, files in os.walk(root):
+            if cur.count(os.sep) - base >= depth:
+                subdirs[:] = []
+                continue
+            if f"ffmpeg{EXE}".lower() in (f.lower() for f in files):
+                found.append(cur)
+    return found
+
+
+def find_ffmpeg(setting: str = "", tools_dir: Path = None, path_env: str = None, *, live=None, globs=None,
+                deep: bool = False, check=None) -> dict:
+    """{"ffmpeg", "ffprobe", "source"} or None. source: "settings" | "downloaded" | "path" | "registry" | "known"
+    | "scan". setting may be ffmpeg.exe itself, its folder or that folder's bin; ffprobe must sit next to it.
+    path_env given (tests, the download check): only that PATH is looked at, unless live / globs are passed too.
+    check(path) -> bool says a candidate runs (default: ffmpeg -version, cached)."""
+    check = ffmpeg_works if check is None else check
+
+    def hit(folder, source):
+        pair = _pair_in(Path(folder))
+        if pair and check(pair[0]):
+            return {"ffmpeg": pair[0], "ffprobe": pair[1], "source": source}
+        return None
     if setting:
         s = Path(setting.strip().strip('"'))
-        pair = _pair_in(s) if s.is_dir() else _pair_in(s.parent) if s.name.lower().startswith("ffmpeg") else None
-        if pair:
-            return {"ffmpeg": pair[0], "ffprobe": pair[1], "source": "settings"}
+        for folder in ((s, s / "bin") if s.is_dir() else (s.parent,) if s.name.lower().startswith("ffmpeg") else ()):
+            r = hit(folder, "settings")
+            if r:
+                return r
     tools_dir = TOOLS_DIR if tools_dir is None else Path(tools_dir)
     for folder in (tools_dir, tools_dir / "bin"):
-        pair = _pair_in(folder)
-        if pair:
-            return {"ffmpeg": pair[0], "ffprobe": pair[1], "source": "downloaded"}
+        r = hit(folder, "downloaded")
+        if r:
+            return r
+    explicit = path_env is not None
     env = os.environ.get("PATH", "") if path_env is None else path_env
+    seen = set()
     for d in env.split(os.pathsep):
-        if d.strip():
-            pair = _pair_in(Path(d.strip().strip('"')))
-            if pair:
-                return {"ffmpeg": pair[0], "ffprobe": pair[1], "source": "path"}
+        d = d.strip().strip('"')
+        if d and d.lower() not in seen:
+            seen.add(d.lower())
+            r = hit(d, "path")
+            if r:
+                return r
+    if live is None:
+        live = [] if explicit else live_path_dirs()
+    for d in live:
+        if d and d.lower() not in seen:
+            seen.add(d.lower())
+            r = hit(d, "registry")
+            if r:
+                return r
+    if globs is None:
+        globs = [] if explicit else (FFMPEG_GLOBS_WIN if os.name == "nt" else FFMPEG_GLOBS_POSIX)
+    for d in _glob_dirs(globs):
+        r = hit(d, "known")
+        if r:
+            return r
+    if deep:
+        for d in scan_for_ffmpeg():
+            r = hit(d, "scan")
+            if r:
+                return r
     return None
 
 
@@ -186,7 +302,7 @@ def download_ffmpeg(dest: Path = None, url: str = FFMPEG_URL, sha256: str = FFMP
                     raise Cancelled()
                 with z.open(n) as src, open(target, "wb") as out:
                     shutil.copyfileobj(src, out, CHUNK)
-        ff = find_ffmpeg(tools_dir=staging, path_env="")
+        ff = find_ffmpeg(tools_dir=staging, path_env="", check=bool)      # the run check is `verify` below
         if not ff:
             raise MediaError(t_('media_download_ffmpeg.the_download_does_not_contain_ffmpeg'))
         (verify or ffmpeg_version)(ff)
@@ -194,7 +310,7 @@ def download_ffmpeg(dest: Path = None, url: str = FFMPEG_URL, sha256: str = FFMP
             shutil.rmtree(dest, ignore_errors=True)
         os.replace(staging, dest)
         staging = None
-        return find_ffmpeg(tools_dir=dest, path_env="")
+        return find_ffmpeg(tools_dir=dest, path_env="", check=bool)
     finally:
         try:
             part.unlink()

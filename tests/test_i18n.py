@@ -77,7 +77,8 @@ def test_nothing_left_at_the_call_sites():
 
 
 def test_every_t_call_has_an_english_text():
-    src = _app_source() + "".join((ROOT / m).read_bytes().decode("utf-8") for m in ("srt_sync.py", "srt_media.py"))
+    src = _app_source() + "".join((ROOT / m).read_bytes().decode("utf-8") for m in ("srt_sync.py", "srt_media.py",
+                                                                                         "srt_quality.py", "srt_update.py"))
     keys = set(re.findall(r"\bt_\('([^']+)'", src))
     keys |= {f"sync_status.{s}" for s in ("in_sync", "offset", "drift", "offset_drift", "uneven", "cut",
                                            "cannot_tell")}                      # built as t_(f"sync_status.{…}")
@@ -149,7 +150,8 @@ def test_number_marks_only_in_number_fields(monkeypatch):
         i18n.EN.pop("test.n", None)
 
 
-@pytest.mark.parametrize("module", ["srt_studio", "srt_sync.py", "srt_media.py"])
+@pytest.mark.parametrize("module", ["srt_studio", "srt_sync.py", "srt_media.py", "srt_quality.py",
+                                    "srt_update.py"])
 def test_nothing_left_for_the_second_sweep(module):
     """No sentence-like text left outside t_() apart from the deliberate exclusions (prompts, notices, data)."""
     _p = importlib.util.spec_from_file_location("i18n_prose", ROOT / "tools" / "i18n_prose.py")

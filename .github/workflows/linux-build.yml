@@ -43,6 +43,7 @@ jobs:
             --add-data "assets:assets" \
             --collect-all anthropic --collect-all certifi --collect-all pysubs2 --collect-all numpy --collect-all webrtcvad \
             --hidden-import srt_sync --hidden-import srt_media --hidden-import srt_i18n --hidden-import srt_i18n_catalog \
+            --hidden-import srt_quality --hidden-import srt_update \
             srt_studio.py
           cp LICENSE README.md "SRT Studio.sh" pricing.example.json "dist/SRT Studio/"
       - name: Smoke test (the binary starts and is still running after 20 s)

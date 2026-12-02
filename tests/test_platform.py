@@ -61,6 +61,7 @@ def test_restart_now_starts_the_real_program(app_mod, monkeypatch):
         monkeypatch.setattr(mod.sys, "executable", fake_exe if mod is nb else sys.executable)
         monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
         me = types.SimpleNamespace(_jobs={}, is_translating=False, _on_close=lambda: None)
+        me._start_other_copy = lambda cmd, cwd, m=mod, s=me: m.App._start_other_copy(s, cmd, cwd)   # v0.10.2 AF5
         mod.App._restart_app(me)
     compiled_cmd, source_cmd = started
     assert len(compiled_cmd) == 1 and compiled_cmd[0] != fake_exe and os.path.isfile(compiled_cmd[0])

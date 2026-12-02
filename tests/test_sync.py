@@ -361,3 +361,151 @@ def test_s2_different_intro_is_a_part_of_its_own():
     res = ss.match_blocks(REF, sub)
     assert res.status == "cut" and [g["offset_ms"] for g in res.segments] == [0, -45_000]
     assert _accuracy(res, sub, TRUE) >= 0.95
+
+
+def _media_dir():
+    import os
+    env = os.environ.get("SRT_STUDIO_MEDIA")
+    if env:
+        return pathlib.Path(env)
+    for up in pathlib.Path(__file__).resolve().parents:
+        if (up / "test media").is_dir():
+            return up / "test media"
+    return None
+
+
+def _srt_times_only(path):
+    """Blocks with only their timestamp (enough for the matcher), read from an .srt; the text is not used."""
+    import re
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    return [{"id": str(i + 1), "timestamp": m.group(0), "text_lines": ["-"]} for i, m in
+            enumerate(re.finditer(r"\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}", text))]
+
+
+@pytest.mark.parametrize("shift_ms", [1_000, -30_000])
+def test_sr1_a_shifted_film_is_not_read_as_a_cut(shift_ms):
+    """SR1 (v0.10.2): with the NCC proof, Dunkirk pt shifted by +1 s got a 2-part "cut" (3 end-credit lines matched
+    17 s away by chance) and −30 s a first part 98 min away. Needs test media (its stress speech cache); read only."""
+    media = _media_dir()
+    srt = media and media / "Dunkirk (2017) [1080p] [Action-Adventure].pt.srt"
+    npz = media and media / "stress" / "speech" / "d1875e09acfe78149562.npz"
+    if not (srt and srt.is_file() and npz.is_file()):
+        pytest.skip("needs test media (Dunkirk pt subtitle and its speech cache)")
+    import numpy as np
+    times = np.load(npz)["times"]
+    sub = ss.shift(_srt_times_only(srt), shift_ms)
+    res = ss.match_speech(times, sub)
+    assert res.status == "offset" and len(res.segments) == 1, (res.status, res.segments)
+    assert abs(res.offset_ms + shift_ms) <= 200        # the film's own detector bias is about 60 ms
+
+
+def test_sr1_uneven_sections_with_dense_lines_are_found():
+    """SR1 (v0.10.2): FAQ's lines follow each other so closely that a real 0.5 s step barely changes the overlap
+    (1-4 %), so v0.10.1 read the T12 pattern (an offset that changes every few minutes) as one constant offset with
+    15 % of the lines more than 0.5 s off. Three sections in a row pointing to the same step now count. FAQ en, its
+    offset changed every 6 minutes, synced to FAQ pt. Needs test media; read only."""
+    import numpy as np
+    media = _media_dir()
+    name = "Frequently Asked Questions About Time Travel (2009) [1080p] [Comedy-Sci-Fi].{}.srt"
+    if not (media and (media / name.format("en")).is_file() and (media / name.format("pt")).is_file()):
+        pytest.skip("needs test media (FAQ en and pt subtitles)")
+    en, pt = _srt_times_only(media / name.format("en")), _srt_times_only(media / name.format("pt"))
+    offs = [-1000, -1600, -900, -1500, -700, -1400, -800, -1700, -1000, -1500, -600, -1300, -900, -1600, -1000]
+    truth = ss.match_blocks(pt, en).tmap            # the two in-sync files differ by a small constant (0.15 s)
+    sub, true = [], []
+    for b in en:
+        s, e = ss.parse_timestamp(b["timestamp"])
+        o = offs[min(int(s // 360_000), len(offs) - 1)]
+        sub.append({**b, "timestamp": ss.make_timestamp(s + o, e + o)})
+        true.append(truth(s))
+    res = ss.match_blocks(pt, sub)
+    assert res.status == "uneven", (res.status, len(res.segments))
+    new = np.array([res.tmap(ss.parse_timestamp(b["timestamp"])[0]) for b in sub])
+    off = float(np.mean(np.abs(new - np.array(true)) > 500))
+    assert off < 0.05, f"{off:.1%} of the lines more than 0.5 s off (v0.10.1: 15 %)"
+
+
+# SR1 (v0.10.2): per-line error after the sync, recorded 2026-12-01 (Workbench\Plan Assets\SR1\sr1_sec9full.json):
+# (median, 90th percentile) of |start after the sync − true start| in ms, seed 7. Audio: against the film's speech
+# (stress speech caches), so the film's own detector bias is in the numbers. Subtitle: against the other language's
+# file, relative to where the untouched file lands on it. Cases with a known false "in sync" (DLG pt cut, Tenet cut
+# "cannot tell") are left out: they are open items, not a level to keep.
+_SR1_SPEECH = {"BR": "bb677f2207c44d44c6bb", "DLG": "158194422cb8f249fbd5", "Dun": "d1875e09acfe78149562",
+               "Ten": "8bb5cc43b88ddd8a1e0d"}
+_SR1_RECORDED = {
+    ("audio", "BR", "en", "offset +2.5 s"): (40, 40), ("audio", "BR", "en", "cut 1×5 min"): (10, 80),
+    ("audio", "BR", "pt", "offset +2.5 s"): (140, 140), ("audio", "BR", "pt", "cut 1×5 min"): (100, 190),
+    ("audio", "DLG", "en", "offset +2.5 s"): (20, 20), ("audio", "DLG", "en", "cut 1×5 min"): (20, 30),
+    ("audio", "DLG", "pt", "offset +2.5 s"): (70, 70),
+    ("audio", "Dun", "en", "offset +2.5 s"): (60, 60), ("audio", "Dun", "en", "cut 1×5 min"): (70, 80),
+    ("audio", "Dun", "pt", "offset +2.5 s"): (60, 60), ("audio", "Dun", "pt", "cut 1×5 min"): (10, 200),
+    ("audio", "Ten", "en", "offset +2.5 s"): (20, 20), ("audio", "Ten", "pt", "offset +2.5 s"): (70, 70),
+    ("subtitle", "BR", "en", "cut 1×5 min"): (10, 10), ("subtitle", "BR", "pt", "cut 1×5 min"): (10, 10),
+    ("subtitle", "DLG", "en", "cut 1×5 min"): (0, 0), ("subtitle", "DLG", "pt", "cut 1×5 min"): (0, 0),
+    ("subtitle", "Ten", "en", "cut 1×5 min"): (0, 0), ("subtitle", "Ten", "pt", "cut 1×5 min"): (10, 10),
+}
+
+
+@pytest.mark.parametrize("key", list(_SR1_RECORDED), ids=lambda k: " ".join(k))
+def test_sr1_per_line_error_is_not_worse_than_recorded(key):
+    """SR1 (v0.10.2), plan: the measurement as a test that fails when the median or the 90th percentile of the
+    per-line error gets worse than the recorded numbers (10 ms slack: one step of the fine grid). Uses the stress
+    set's own distortions (tests/stress_sync.py). Needs test media; read only."""
+    import numpy as np
+    try:
+        import stress_sync as S
+    except Exception as e:                       # no test media (CI): stress_sync finds its folder on import
+        pytest.skip(f"needs test media ({e})")
+    path, film, lang, case = key
+    media = S.MEDIA
+    npz = media / "stress" / "speech" / f"{_SR1_SPEECH[film]}.npz"
+    if not npz.is_file():
+        pytest.skip("needs the stress speech cache")
+    blocks = S._blocks_from(S.SRC[f"{film}.{lang}"])
+    d = {x[0]: x for x in S.distortions()}[case]
+    x = S.distort(blocks, d[1], d[2], 7)
+    if path == "audio":
+        res, truth = ss.match_speech(np.load(npz)["times"], x), None
+    else:
+        ref = S._blocks_from(S.SRC[f"{film}.{'pt' if lang == 'en' else 'en'}"])
+        base = ss.match_blocks(ref, blocks)
+        truth = base.tmap if base.tmap is not None else ss.map_shift(0)
+        res = ss.match_blocks(ref, x)
+    applied = res.tmap is not None and res.status not in ("in_sync", "cannot_tell")
+    tm = res.tmap if applied else ss.map_shift(0)
+    err = sorted(abs(tm(S._times(b)[0]) - (truth(b["_true"][0]) if truth else b["_true"][0]))
+                 for b in x if b.get("_true"))
+    n = len(err)
+    med, p90 = err[min(n - 1, int(0.5 * (n - 1) + 0.5))], err[min(n - 1, int(0.9 * (n - 1) + 0.5))]
+    want_med, want_p90 = _SR1_RECORDED[key]
+    assert med <= want_med + 10 and p90 <= want_p90 + 10, \
+        f"{res.status}: median {med:.0f} ms (recorded {want_med}), p90 {p90:.0f} ms (recorded {want_p90})"
+
+
+@pytest.mark.parametrize("seed", [7, 47])
+def test_sr1_random_line_errors_against_the_audio_are_not_uneven(seed):
+    """SR1 (v0.10.2): the weak-run rule for uneven timing (above) also ran against a video, where speech-detection
+    noise formed runs on random ±0.3 s line errors: Tenet pt came back "uneven" and moved 4 % of its lines more than
+    0.5 s. Weak runs are now used only against a subtitle. Needs test media (its stress speech cache); read only."""
+    import random
+    import numpy as np
+    media = _media_dir()
+    srt = media and media / "Tenet (2020) [1080p] [Sci-Fi].pt.srt"
+    npz = media and media / "stress" / "speech" / "8bb5cc43b88ddd8a1e0d.npz"
+    if not (srt and srt.is_file() and npz.is_file()):
+        pytest.skip("needs test media (Tenet pt subtitle and its speech cache)")
+    times = np.load(npz)["times"]
+    blocks = _srt_times_only(srt)
+    rnd = random.Random(seed)
+    sub, true = [], []
+    for b in blocks:
+        s, e = ss.parse_timestamp(b["timestamp"])
+        j = rnd.randint(-300, 300)
+        sub.append({**b, "timestamp": ss.make_timestamp(max(0, s + j), max(1, e + j))})
+        true.append(s)
+    base = ss.match_speech(times, blocks).tmap          # where the untouched file lands (the film's own bias)
+    res = ss.match_speech(times, sub)
+    assert res.status != "uneven", (res.status, len(res.segments))
+    new = np.array([res.tmap(ss.parse_timestamp(b["timestamp"])[0]) for b in sub])
+    off = float(np.mean(np.abs(new - np.array([base(t) for t in true])) > 500))
+    assert off < 0.01, f"{off:.1%} of the lines more than 0.5 s off"
